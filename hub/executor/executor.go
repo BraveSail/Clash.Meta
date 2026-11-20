@@ -112,6 +112,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	// binding those from inside the apply is what made the app's startListener
 	// wait on a port this core had already taken.
 	listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
+	updateListeners(cfg.General, cfg.Listeners, force)
 	//updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
