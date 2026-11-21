@@ -55,6 +55,8 @@ const (
 	ZeroTier
 	EasyTier
 	GostRelay
+	TailnetPeer
+	PeerDirectory
 )
 
 const (
@@ -243,6 +245,10 @@ func (at AdapterType) String() string {
 		return "EasyTier"
 	case GostRelay:
 		return "GostRelay"
+	case TailnetPeer:
+		return "TailnetPeer"
+	case PeerDirectory:
+		return "PeerDirectory"
 	case Relay:
 		return "Relay"
 	case Selector:

@@ -104,7 +104,15 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateGeneral(cfg.General, true)
 	updateDNS(cfg.DNS, cfg.General.IPv6)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
-	//updateListeners(cfg.General, cfg.Listeners, force)
+	// The listeners a profile declares belong to the profile, not to the app
+	// that happened to start this process - but only a core without an app is
+	// the one that has to open them. A standalone core (the ONT, a server)
+	// sets MESH_STANDALONE=1 in its init script; an app-driven core leaves the
+	// listeners to the app's startListener, which binds the same profile and
+	// would otherwise fight this one for the port.
+	if os.Getenv("MESH_STANDALONE") == "1" {
+		listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
+	}
 	//updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
