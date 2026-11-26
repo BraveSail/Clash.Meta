@@ -17,6 +17,7 @@
 package hubprofile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,9 +35,9 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
-	meshident "github.com/metacubex/mihomo/component/mesh"
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/dialer"
+	meshident "github.com/metacubex/mihomo/component/mesh"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -220,8 +221,9 @@ func New(config Config, apply ApplyFunc) (*Client, error) {
 		return dialer.DialContext(ctx, network, address)
 	}
 	client.direct = &http.Client{
-		Timeout:   fetchTimeout,
-		Transport: transportFor(nil),
+		Timeout:       fetchTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     transportFor(nil),
 	}
 
 	if proxy := strings.TrimSpace(config.Proxy); proxy != "" {
@@ -232,8 +234,9 @@ func New(config Config, apply ApplyFunc) (*Client, error) {
 		client.proxyConfigured = true
 		client.dialThrough = tunnel.DialContext
 		client.through = &http.Client{
-			Timeout:   fetchTimeout,
-			Transport: transportFor(tunnel.DialContext),
+			Timeout:       fetchTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport:     transportFor(tunnel.DialContext),
 		}
 	}
 	return client, nil
@@ -524,6 +527,14 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 	switch response.StatusCode {
 	case http.StatusNotModified:
 		return nil
+	case http.StatusUnauthorized:
+		if c.config.Token == "" && len(c.config.SigningSeed) > 0 {
+			if err := c.registerVia(ctx, attempt); err != nil {
+				return wayAnswered{err: err}
+			}
+			return wayAnswered{err: errors.New("profile: device key registered; waiting for Hub approval")}
+		}
+		return wayAnswered{err: errors.New("profile: Hub rejected the configured credential")}
 	case http.StatusNotFound:
 		return fmt.Errorf("profile: the hub holds no profile for id %q", c.config.ID)
 	case http.StatusOK:
@@ -555,6 +566,49 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 		return wayAnswered{err: err}
 	}
 	log.Infoln("[Profile] applied the profile pulled over %s (etag %s)", attempt.name, responseEtag)
+	return nil
+}
+
+// registerVia offers only the public signing key. The Hub still controls approval.
+func (c *Client) registerVia(ctx context.Context, attempt way) error {
+	root, err := url.Parse(c.config.URL)
+	if err != nil {
+		return fmt.Errorf("profile: invalid registration address: %w", err)
+	}
+	ip := net.ParseIP(root.Hostname())
+	if root.Scheme != "https" && !(root.Scheme == "http" && (root.Hostname() == "localhost" || ip.IsLoopback())) {
+		return errors.New("profile: registration requires HTTPS (except local testing)")
+	}
+	root.Path = strings.TrimRight(root.Path, "/") + "/register"
+	root.RawQuery = ""
+	root.Fragment = ""
+	data := map[string]string{
+		"id":        c.config.ID,
+		"publicKey": meshident.PublicKeyBase64(c.config.SigningSeed),
+	}
+	if name, ok := c.config.Keep["mesh.device-name"].(string); ok && name != "" {
+		data["name"] = name
+	}
+	if osName, ok := c.config.Keep["mesh.device-os"].(string); ok && osName != "" {
+		data["os"] = osName
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, root.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := attempt.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("profile: register device key: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return fmt.Errorf("profile: Hub did not accept device enrollment (HTTP %d)", res.StatusCode)
+	}
 	return nil
 }
 
