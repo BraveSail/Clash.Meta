@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/mesh"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -162,17 +163,17 @@ func NewTailnetPeer(option TailnetPeerOption) (*TailnetPeer, error) {
 		log.Warnln("tailnet-peer: %s configures a directory but this device has no id for it", option.Name)
 	} else {
 		directory, err := acquireDirectoryClient(outbound.PeerDirectoryOption{
-			Name:      option.Name + " directory",
-			URL:       option.DirectoryURL,
-			Token:     option.DirectoryToken,
+			Name:       option.Name + " directory",
+			URL:        option.DirectoryURL,
+			Token:      option.DirectoryToken,
 			UUID:       option.DirectoryUUID,
 			Encryption: option.DirectoryEncryption,
-			ID:        option.directoryID(),
-			Port:      option.Port,
-			Heartbeat: option.Heartbeat,
-			ViaProxy:  option.DirectoryProxy,
-			Hostname:  option.Hostname,
-			OS:        option.OS,
+			ID:         option.directoryID(),
+			Port:       option.Port,
+			Heartbeat:  option.Heartbeat,
+			ViaProxy:   option.DirectoryProxy,
+			Hostname:   option.Hostname,
+			OS:         option.OS,
 		})
 		if err != nil {
 			return nil, err
@@ -313,6 +314,12 @@ func (t *TailnetPeer) noteDialFailure(key string, err error) {
 type countedConn struct {
 	C.Conn
 	release func()
+}
+
+// Preserve the pending outbound handshake so the TCP tunnel can send the
+// VLESS request even when the application is waiting for a server greeting.
+func (c *countedConn) NeedHandshake() bool {
+	return N.NeedHandshake(c.Conn)
 }
 
 func (c *countedConn) Close() error {
