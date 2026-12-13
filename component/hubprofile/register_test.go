@@ -5,11 +5,38 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 
 	meshident "github.com/metacubex/mihomo/component/mesh"
 )
+
+func TestManagedProfileNeverWritesTheHubResponse(t *testing.T) {
+	path := t.TempDir() + "/profile.yaml"
+	const body = "mesh: {directory-id: local}\n"
+	var received string
+	client := Client{
+		config: Config{File: path, MemoryOnly: true},
+		apply: func(b []byte) error {
+			received = string(b)
+			return nil
+		},
+	}
+	if err := client.applyYAML([]byte(body)); err != nil || received != body {
+		t.Fatalf("in-memory apply failed: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("raw profile written in managed mode: %v", err)
+	}
+	client.config.MemoryOnly = false
+	if err := client.applyYAML([]byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != body {
+		t.Fatalf("standalone client lost its file: %v", err)
+	}
+}
 
 func TestSignedBootstrapRegistersWithoutSharedToken(t *testing.T) {
 	seed := make([]byte, 32)

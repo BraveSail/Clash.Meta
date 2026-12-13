@@ -71,8 +71,14 @@ func ParseWithPath(path string) (*config.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	return ParseWithBytes(buf)
+	raw, err := config.UnmarshalRawConfig(buf)
+	if err != nil {
+		return nil, err
+	}
+	if DefaultConfigFileHook != nil {
+		DefaultConfigFileHook(path, raw)
+	}
+	return config.ParseRawConfig(raw)
 }
 
 // ParseWithBytes config with buffer

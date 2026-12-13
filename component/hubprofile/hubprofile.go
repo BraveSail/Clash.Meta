@@ -76,6 +76,8 @@ type Config struct {
 	// File is where the pulled YAML is kept. Empty keeps it in the home
 	// directory, named after the id.
 	File string `yaml:"file,omitempty" json:"file,omitempty"`
+	// An embedding client can own persistence and keep device data out of its YAML.
+	MemoryOnly bool `yaml:"-" json:"-"`
 	// PollSeconds overrides defaultPollInterval. Zero keeps the default.
 	PollSeconds int `yaml:"poll-seconds,omitempty" json:"poll-seconds,omitempty"`
 	// Proxy is an HTTP proxy the requests go through, for a network that
@@ -654,13 +656,21 @@ func (c *Client) rememberWay(index int) {
 	c.mu.Unlock()
 }
 
-// applyYAML merges the device's own identity in, writes the result beside the
-// running configuration, and hands it to the applier.
-//
-// The write comes first so a device that restarts comes back on the profile it
-// was running, rather than on whatever it was started with.
+// Standalone clients persist before applying so a restart uses the last pull.
 func (c *Client) applyYAML(body []byte) error {
 	merged := c.merge(body)
+	if !c.config.MemoryOnly {
+		if err := c.saveYAML(merged); err != nil {
+			return err
+		}
+	}
+	if c.apply == nil {
+		return nil
+	}
+	return c.apply(merged)
+}
+
+func (c *Client) saveYAML(merged []byte) error {
 	path := c.config.filePath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("profile: %w", err)
@@ -672,10 +682,7 @@ func (c *Client) applyYAML(body []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("profile: %w", err)
 	}
-	if c.apply == nil {
-		return nil
-	}
-	return c.apply(merged)
+	return nil
 }
 
 // merge puts the device's own identity back over the pulled YAML.
