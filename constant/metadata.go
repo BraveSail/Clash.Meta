@@ -19,6 +19,7 @@ const (
 	TCP NetWork = iota
 	UDP
 	ALLNet
+	ICMP
 	InvalidNet = 0xff
 )
 
@@ -69,6 +70,8 @@ func (n NetWork) String() string {
 		return "tcp"
 	case UDP:
 		return "udp"
+	case ICMP:
+		return "icmp"
 	case ALLNet:
 		return "all"
 	default:

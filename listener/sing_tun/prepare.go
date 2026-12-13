@@ -18,12 +18,19 @@ import (
 func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
 	switch network {
 	case N.NetworkICMP: // our fork only send those type to PrepareConnection now
+		// An echo is a connection like any other: if the rules pick an outbound
+		// that can carry it, hand the packet over instead of answering it here.
+		if !h.DisableICMPForwarding {
+			if proxied := h.prepareICMPProxy(context.Background(), source, destination, routeContext, timeout); proxied != nil {
+				return proxied, nil
+			}
+		}
 		if h.DisableICMPForwarding || h.skipPingForwardingByAddr(destination.Addr) { // skip if ICMP handling is disabled or other condition
 			log.Infoln("[ICMP] %s %s --> %s using fake ping echo", network, source, destination)
 			return nil, nil
 		}
 		log.Infoln("[ICMP] %s %s --> %s using DIRECT", network, source, destination)
-		directRouteDestination, err := ping.ConnectDestination(context.TODO(), log.SingLogger, dialer.ICMPControl(destination.Addr), destination.Addr, routeContext, timeout)
+		directRouteDestination, err := directICMPDestination(destination, routeContext, timeout)
 		if err != nil {
 			log.Warnln("[ICMP] failed to connect to %s", destination)
 			return nil, err
@@ -32,6 +39,13 @@ func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, 
 		return directRouteDestination, nil
 	}
 	return nil, nil
+}
+
+// directICMPDestination is the path an echo keeps when no outbound carries it:
+// sing-tun's own socket, which the dialer binds to the interface the machine
+// would use, so the echo leaves without entering these rules a second time.
+func directICMPDestination(destination M.Socksaddr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
+	return ping.ConnectDestination(context.TODO(), log.SingLogger, dialer.ICMPControl(destination.Addr), destination.Addr, routeContext, timeout)
 }
 
 func (h *ListenerHandler) skipPingForwardingByAddr(addr netip.Addr) bool {

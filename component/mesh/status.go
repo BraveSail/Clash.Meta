@@ -116,6 +116,7 @@ func (r *StatusRegistry) NoteReport(addr string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reported = addr
+	r.address = addr
 	r.reportAt = r.clock.Now()
 	r.dirErr = ""
 }

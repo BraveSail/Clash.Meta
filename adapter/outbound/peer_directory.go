@@ -19,12 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
-	meshident "github.com/metacubex/mihomo/component/mesh"
 	"github.com/metacubex/mihomo/component/mesh"
+	meshident "github.com/metacubex/mihomo/component/mesh"
 	"github.com/metacubex/mihomo/component/peerdirectory"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -151,9 +152,12 @@ type PeerDirectory struct {
 	// optional: a PeerDirectory can be built by a caller that has no mesh (a
 	// test, or a bare lookup client), and the status surface must not be a
 	// requirement for the directory to work.
-	registry *mesh.StatusRegistry
-	ctx      context.Context
-	cancel   context.CancelFunc
+	registry  atomic.Pointer[mesh.StatusRegistry]
+	startOnce sync.Once
+	persistMu sync.Mutex
+	reportMu  sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	mu         sync.Mutex
 	etag       string
@@ -174,22 +178,21 @@ type PeerDirectory struct {
 	// registered records that the key has been handed to the directory once in
 	// this process, so a pending device does not re-register on every beat.
 	registered bool
-	warnedOnce        bool
+	warnedOnce bool
 	// refreshMu guards refreshing, the set of ids a background refresh is
 	// already in flight for: a burst of connections that all find the same
 	// stale answer still costs one lookup.
 	refreshMu  sync.Mutex
 	refreshing map[string]bool
-	// lastSeen remembers the address last handed out per id, so a move is worth
-	// one log line rather than one per connection.
-	lastSeen map[string]string
 }
 
 type cachedPeer struct {
-	addr string
-	port int
-	self bool
-	at   time.Time
+	refresh   bool
+	persisted bool
+	addr      string
+	port      int
+	self      bool
+	at        time.Time
 	// uuid and encryption are what this peer listens as, when the directory
 	// said. They are cached with the address so a dial can use the peer's own
 	// key instead of one the whole mesh shares.
@@ -198,6 +201,14 @@ type cachedPeer struct {
 }
 
 func NewPeerDirectory(option PeerDirectoryOption) (*PeerDirectory, error) {
+	d, err := PreparePeerDirectory(option)
+	if err == nil {
+		d.Start()
+	}
+	return d, err
+}
+
+func PreparePeerDirectory(option PeerDirectoryOption) (*PeerDirectory, error) {
 	// The address a node is given may carry the credential as a parameter, so
 	// that one link configures the hub and the token together. The paths this
 	// type appends to it (`/report`, `/lookup`) are built by string
@@ -274,16 +285,6 @@ func NewPeerDirectory(option PeerDirectoryOption) (*PeerDirectory, error) {
 		heartbeat: heartbeat,
 		peers:     map[string]cachedPeer{},
 	}
-	peerdirectory.Register(option.Name, directory)
-	log.Debugln("[PeerDirectory](%s) reporting as %s every %s when nothing changes", option.Name, option.ID, heartbeat)
-	// Addresses learned before a restart are read back first: a dial that
-	// arrives before the first lookup completes then answers from disk instead
-	// of waiting on the directory.
-	directory.loadPersistedPeers()
-	go directory.startUnderlayWatch()
-	go directory.run()
-	// A device with no token proves its id with a key instead. The key lives
-	// in the core's home, not in the profile: one profile runs everywhere.
 	if option.Token == "" {
 		if keys, err := meshident.LoadOrCreateKeys(""); err == nil {
 			directory.signingSeed = keys.Signing
@@ -294,10 +295,23 @@ func NewPeerDirectory(option PeerDirectoryOption) (*PeerDirectory, error) {
 				directory.option.Encryption = keys.Encryption
 			}
 		} else {
-			log.Errorln("[PeerDirectory](%s) cannot use the device key: %v", option.Name, err)
+			cancel()
+			return nil, fmt.Errorf("peer-directory: load signing key: %w", err)
 		}
 	}
 	return directory, nil
+}
+
+func (d *PeerDirectory) Start() {
+	d.startOnce.Do(func() {
+		if d.ctx.Err() != nil {
+			return
+		}
+		d.loadPersistedPeers()
+		peerdirectory.Register(d.option.Name, d)
+		go d.startUnderlayWatch()
+		go d.run()
+	})
 }
 
 // directoryTransport is how a request to the peer directory leaves the machine:
@@ -365,7 +379,11 @@ func (d *PeerDirectory) do(ctx context.Context, build func() (*http.Request, err
 			// route working: the directory replied, and asking the other way
 			// would get the same reply. That is why only a transport failure
 			// moves the walk on.
-			d.noteRoute(way.name, nil)
+			if response.StatusCode >= 400 {
+				d.noteRoute(way.name, fmt.Errorf("HTTP %d", response.StatusCode))
+			} else {
+				d.noteRoute(way.name, nil)
+			}
 			if i != 0 {
 				d.rememberWay(way.name)
 				log.Debugln("[PeerDirectory](%s) reached the directory over %s", d.Name(), way.name)
@@ -385,26 +403,28 @@ func (d *PeerDirectory) do(ctx context.Context, build func() (*http.Request, err
 // is a setter rather than a constructor argument because the registry is built
 // by the mesh, and the directory can be shared with a caller that has no mesh.
 func (d *PeerDirectory) SetRegistry(registry *mesh.StatusRegistry) {
-	d.registry = registry
+	d.registry.Store(registry)
 }
 
 // noteRoute reports one route's outcome, and does nothing when no status surface
 // is attached: a directory without a mesh is a normal configuration.
 func (d *PeerDirectory) noteRoute(route string, err error) {
-	if d.registry == nil {
+	r := d.registry.Load()
+	if r == nil {
 		return
 	}
-	d.registry.NoteRoute(route, err)
+	r.NoteRoute(route, err)
 }
 
 // noteReport reports that the directory accepted this node's address. A node
 // whose address the hub has never acknowledged is a node nobody can reach, so
 // this is worth surfacing separately from the route that carried it.
 func (d *PeerDirectory) noteReport(addr string) {
-	if d.registry == nil {
+	r := d.registry.Load()
+	if r == nil {
 		return
 	}
-	d.registry.NoteReport(addr)
+	r.NoteReport(addr)
 }
 
 // wayFallbackGrace is how long a fallback route keeps its place at the front of
@@ -471,90 +491,84 @@ func (d *PeerDirectory) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// PeerAddress answers where [id] is: this node answers for itself without a
-// request, everyone else comes from the directory with a short cache so a burst
-// of connections shares one lookup. A directory that resolves this name to a
-// record carrying this node's own id has answered with this node - that is how
-// a profile addresses a device by the alias the dashboard gave it and is still
-// handed back to itself.
-//
-// A dial must never wait on the directory. An answer inside peerDirectoryLookupTTL
-// is returned as it stands; an answer that has aged out is returned as it stands
-// too, and the refresh runs in the background, so a slow or unreachable directory
-// costs a dial nothing. Only a peer never seen before - no memory, no persisted
-// entry - waits for a lookup, and that wait is bounded by the client's timeout.
+type Endpoint struct {
+	mesh.PeerAnswer
+	UUID       string
+	Encryption string
+}
+
+var errPeerMissing = errors.New("unknown or expired peer")
+
 func (d *PeerDirectory) PeerAddress(ctx context.Context, id string) (string, int, bool, error) {
+	ep, err := d.Endpoint(ctx, id)
+	return ep.Addr, ep.Port, ep.Self, err
+}
+
+func (d *PeerDirectory) Endpoint(ctx context.Context, id string) (Endpoint, error) {
+	return d.ResolveEndpoint(ctx, id, "")
+}
+
+func (d *PeerDirectory) ResolveEndpoint(ctx context.Context, id, expected string) (Endpoint, error) {
+	if id == "" {
+		return Endpoint{}, errors.New("empty directory peer")
+	}
 	if id == d.option.ID {
-		return "", d.option.Port, true, nil
+		return Endpoint{PeerAnswer: mesh.PeerAnswer{Self: true, Port: d.option.Port, Source: "local", At: time.Now()}}, nil
 	}
 	d.mu.Lock()
 	cached, ok := d.peers[id]
 	d.mu.Unlock()
-	// Only an answer that names another device can be handed out without
-	// asking: "this name is me" is a judgement about the directory's current
-	// data (an alias added or removed changes it) and a stale one would hand
-	// this node its own address, which a dial must never do. A cached self is
-	// therefore re-confirmed rather than reused.
-	//
-	// An answer past stalePeerTTL is not handed out either: only a persisted
-	// entry can reach that age (a running process refreshes behind every dial
-	// past peerDirectoryLookupTTL, and a report keeps the directory's own copy
-	// fresh), and a device that has been off the network for a day has had time
-	// to move. Asking in front of the dial costs a wait; dialling where the
-	// peer used to be costs a failed dial plus the retry that follows.
-	if ok && cached.addr != "" && !cached.self && usableStalePeer(cached.at) {
-		// An answer in hand is returned now; a stale one is refreshed behind
-		// the dial rather than in front of it.
-		if time.Since(cached.at) >= peerDirectoryLookupTTL {
+	if ok && usableStalePeer(cached.at) && (cached.self || (cached.addr != "" && (expected == "" || cached.uuid == expected))) {
+		if cached.refresh || time.Since(cached.at) >= peerDirectoryLookupTTL {
 			d.refreshPeerAsync(id)
 		}
-		return cached.addr, cached.port, false, nil
-	}
-	answer, err := d.lookup(ctx, id)
-	addr, port, nodeID := answer.addr, answer.port, answer.id
-	if err != nil {
-		if ok && !cached.self && usableStalePeer(cached.at) {
-			// The directory is unreachable or the record expired: an address we
-			// saw a moment ago is still the best guess, and the caller's dial
-			// either works or fails into its own retry. A cached "this is me"
-			// is not a guess worth making: answering it would point this node
-			// at itself.
-			log.Debugln("[PeerDirectory](%s) lookup %s failed (%v); keeping %s from %s ago", d.Name(), id, err, cached.addr, time.Since(cached.at).Round(time.Second))
-			return cached.addr, cached.port, false, nil
+		source := "memory"
+		if cached.persisted {
+			source = "persisted"
 		}
-		return "", 0, false, err
+		return endpointOf(cached, source), nil
 	}
-	self := nodeID != "" && nodeID == d.option.ID
-	d.storePeer(id, cachedPeer{addr: addr, port: port, self: self, at: time.Now(),
-		uuid: answer.uuid, encryption: answer.encryption})
-	if !self {
-		// A peer whose address is known survives a restart: the next dial after
-		// one does not have to reach the directory first.
-		d.storePersistedPeer(id, addr, port)
-	} else {
-		// The directory resolved this name to this node: the service the name
-		// reaches is the one this node serves. Nothing to persist for a peer
-		// that is this node.
-		d.forgetPersistedPeer(id)
-		return "", d.option.Port, true, nil
+	ep, err := d.fetchEndpoint(ctx, id)
+	if err == nil && !ep.Self && expected != "" && ep.UUID != expected {
+		return Endpoint{}, errors.New("peer identity changed; awaiting directory revision")
 	}
-	return addr, port, false, nil
+	return ep, err
 }
 
-// storePeer records one answer in memory under the lock the rest of the type
-// uses, so a reader never sees a half-written entry.
-// PeerIdentity answers what the peer last told the directory it listens as.
-// The third value is false when nothing is known - a peer that has not been
-// resolved yet, or one running an older build that reports no identity - and
-// a caller must then fall back to the key it already has rather than guess.
-func (d *PeerDirectory) PeerIdentity(id string) (uuid, encryption string, known bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	cached, ok := d.peers[id]
-	if !ok || cached.uuid == "" {
-		return "", "", false
+func endpointOf(p cachedPeer, source string) Endpoint {
+	return Endpoint{PeerAnswer: mesh.PeerAnswer{Addr: p.addr, Port: p.port, Self: p.self, Source: source, At: p.at}, UUID: p.uuid, Encryption: p.encryption}
+}
+
+func (d *PeerDirectory) fetchEndpoint(ctx context.Context, id string) (Endpoint, error) {
+	answer, err := d.lookup(ctx, id)
+	if err != nil {
+		if errors.Is(err, errPeerMissing) {
+			d.ForgetPeer(id)
+		}
+		return Endpoint{}, err
 	}
-	return cached.uuid, cached.encryption, true
+	self := answer.id != "" && answer.id == d.option.ID
+	if !self && d.option.Token == "" && (answer.uuid == "" || answer.encryption == "") {
+		d.ForgetPeer(id)
+		return Endpoint{}, errors.New("peer has no complete transport identity")
+	}
+	p := cachedPeer{addr: answer.addr, port: answer.port, self: self, at: time.Now(), uuid: answer.uuid, encryption: answer.encryption}
+	if self {
+		p.addr = ""
+		p.port = d.option.Port
+	}
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
+	if d.ctx.Err() != nil {
+		return Endpoint{}, d.ctx.Err()
+	}
+	d.storePeer(id, p)
+	if self {
+		d.forgetPersistedPeer(id)
+	} else {
+		d.storePersistedPeer(id, p)
+	}
+	return endpointOf(p, "directory"), nil
 }
 
 func (d *PeerDirectory) storePeer(id string, entry cachedPeer) {
@@ -570,7 +584,23 @@ func (d *PeerDirectory) storePeer(id string, entry cachedPeer) {
 // answered by the directory rather than by the answer just proven wrong. A dial
 // that failed is the signal: it calls this through the outbound that owns the
 // record, and the next dial then asks instead of repeating the failure.
+func (d *PeerDirectory) ForgetEndpoint(id string, ep Endpoint) {
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
+	d.mu.Lock()
+	last := d.peers[id]
+	if !last.at.Equal(ep.At) || last.addr != ep.Addr || last.port != ep.Port || last.uuid != ep.UUID || last.encryption != ep.Encryption {
+		d.mu.Unlock()
+		return
+	}
+	delete(d.peers, id)
+	d.mu.Unlock()
+	d.forgetPersistedPeer(id)
+}
+
 func (d *PeerDirectory) ForgetPeer(id string) {
+	d.persistMu.Lock()
+	defer d.persistMu.Unlock()
 	d.mu.Lock()
 	delete(d.peers, id)
 	d.mu.Unlock()
@@ -601,41 +631,15 @@ func (d *PeerDirectory) refreshPeerAsync(id string) {
 		}()
 		ctx, cancel := context.WithTimeout(d.ctx, peerDirectoryRefreshTimeout)
 		defer cancel()
-		answer, err := d.lookup(ctx, id)
-		addr, port, nodeID := answer.addr, answer.port, answer.id
-		if err != nil {
-			log.Debugln("[PeerDirectory](%s) background refresh of %s failed (%v); keeping the answer in hand", d.Name(), id, err)
-			return
-		}
-		self := nodeID != "" && nodeID == d.option.ID
-		if self {
-			d.forgetPersistedPeer(id)
-			return
-		}
-		d.storePeer(id, cachedPeer{addr: addr, port: port, self: false, at: time.Now(),
-			uuid: answer.uuid, encryption: answer.encryption})
-		d.storePersistedPeer(id, addr, port)
-		if d.moved(id, addr) {
-			log.Infoln("[PeerDirectory](%s) %s moved to %s:%d", d.Name(), id, addr, port)
+		_, err := d.fetchEndpoint(ctx, id)
+		if err != nil && d.ctx.Err() == nil {
+			if r := d.registry.Load(); r != nil {
+				r.NotePeerError(id, err)
+			}
 		}
 	}()
 }
 
-// moved reports whether [id]'s address differs from the one last published to
-// this node's own dialers, so a move is worth one log line.
-func (d *PeerDirectory) moved(id, addr string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.lastSeen == nil {
-		d.lastSeen = map[string]string{}
-	}
-	previous, ok := d.lastSeen[id]
-	d.lastSeen[id] = addr
-	return ok && previous != addr
-}
-
-// directoryAnswer is what the directory says about one peer: where it is, and
-// when the peer reported them, the transport identity it listens as.
 type directoryAnswer struct {
 	addr       string
 	port       int
@@ -671,8 +675,8 @@ func (d *PeerDirectory) lookup(ctx context.Context, id string) (directoryAnswer,
 	if err != nil {
 		return directoryAnswer{}, err
 	}
-	if response.StatusCode == http.StatusNotFound {
-		return directoryAnswer{}, fmt.Errorf("peer %q is unknown or expired", id)
+	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized {
+		return directoryAnswer{}, fmt.Errorf("%w: %q", errPeerMissing, id)
 	}
 	if response.StatusCode != http.StatusOK {
 		return directoryAnswer{}, fmt.Errorf("directory answered %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
@@ -690,8 +694,8 @@ func (d *PeerDirectory) lookup(ctx context.Context, id string) (directoryAnswer,
 		return directoryAnswer{}, err
 	}
 	node, ok := payload.Nodes[id]
-	if !ok || node.Addr == "" {
-		return directoryAnswer{}, fmt.Errorf("peer %q is unknown or expired", id)
+	if !ok || node.Addr == "" || node.Port < 1 || node.Port > 65535 {
+		return directoryAnswer{}, fmt.Errorf("%w: %q", errPeerMissing, id)
 	}
 	return directoryAnswer{
 		addr:       node.Addr,
@@ -729,6 +733,11 @@ func (d *PeerDirectory) run() {
 // time, after the address this node would publish changes, and once every
 // heartbeat so the directory can tell a quiet node from an absent one.
 func (d *PeerDirectory) maybeReport(force bool) {
+	d.reportMu.Lock()
+	defer d.reportMu.Unlock()
+	if d.ctx.Err() != nil {
+		return
+	}
 	candidates := localAddresses()
 	// Which interface carries traffic decides what to publish: an interface
 	// scan alone reports every physical NIC, including the SIM that is idle.
@@ -1152,12 +1161,15 @@ func (d *PeerDirectory) InjectNetworkChange() {
 		return
 	}
 	d.lastInject = time.Now()
+	for k, v := range d.peers {
+		v.refresh = true
+		d.peers[k] = v
+	}
 	d.mu.Unlock()
 	// Refresh the underlay answer first: a network change is exactly when the
 	// interface carrying traffic moves, and the report that follows should name
 	// the new one rather than wait for the next probe.
-	d.refreshUnderlayInterface("network change")
-	go d.maybeReport(true)
+	go func() { d.refreshUnderlayInterface("network change"); d.maybeReport(true) }()
 }
 
 func (d *PeerDirectory) Addr() string {
@@ -1184,6 +1196,9 @@ func (d *PeerDirectory) ListenPacketContext(_ context.Context, _ *C.Metadata) (C
 
 func (d *PeerDirectory) Close() error {
 	d.cancel()
+	for _, way := range d.ways {
+		way.client.CloseIdleConnections()
+	}
 	peerdirectory.Unregister(d.option.Name, d)
 	return nil
 }

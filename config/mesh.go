@@ -244,8 +244,14 @@ func expandMesh(rawCfg *RawConfig) error {
 	// properties of the running configuration, so they are resolved here rather
 	// than written into a profile by whoever built it.
 	mesh.DirectoryProxy = meshDirectoryProxy(mesh, rawCfg)
+	if mesh.DirectoryID == "" && mesh.DirectoryToken == "" && mesh.DirectoryURL != "" {
+		mesh.DirectoryID = meshident.Derive().ID
+	}
 	// A resolved block carries its list already, even when that list is
 	// empty; an unresolved one has to be worth reading from the directory.
+	if len(mesh.Devices) == 0 && mesh.DirectoryToken == "" && mesh.DirectoryURL != "" {
+		mesh.DirectoryResolved = true
+	}
 	if len(mesh.Devices) == 0 && !mesh.DirectoryResolved && !meshDiscoveryConfigured(mesh) {
 		return nil
 	}
@@ -277,7 +283,6 @@ func expandMesh(rawCfg *RawConfig) error {
 	// left the list holding this device alone, and a listener that accepts
 	// nobody else refuses every peer the mesh exists to reach.
 
-
 	// The listener half is optional: a profile that writes its listeners by
 	// hand keeps doing that, and a profile written before this half existed
 	// keeps loading.
@@ -299,11 +304,20 @@ func expandMesh(rawCfg *RawConfig) error {
 	}
 
 	identityUUID, _, identityEncryption := meshTransportIdentity(mesh)
+	if len(peers) == 0 && mesh.DirectoryID != "" && mesh.DirectoryToken == "" {
+		peers = []meshPeer{{Name: "mesh-local", ID: mesh.DirectoryID}}
+	}
+	expectations := map[string]string{}
+	for _, dev := range mesh.Devices {
+		if dev.ID != "" && dev.UUID != "" {
+			expectations[dev.ID] = dev.UUID
+		}
+	}
 	for _, peer := range peers {
 		mapping := map[string]any{
-			"name":          peer.Name,
-			"type":          "tailnet-peer",
-			"peer":          peer.Name,
+			"name": peer.Name,
+			"type": "tailnet-peer",
+			"peer": peer.Name,
 			// This entry dials the peer, but its directory half reports where
 			// THIS device is: the port on the entry is the peer's, so taking
 			// it here published the peer's port as this device's own and every
@@ -320,8 +334,11 @@ func expandMesh(rawCfg *RawConfig) error {
 		}
 		if mesh.DirectoryToken != "" {
 			mapping["directory-token"] = mesh.DirectoryToken
-			mapping["directory-uuid"] = identityUUID
-			mapping["directory-encryption"] = identityEncryption
+		}
+		mapping["directory-uuid"] = identityUUID
+		mapping["directory-encryption"] = identityEncryption
+		if expected := expectations[peer.ID]; expected != "" {
+			mapping["expected-uuid"] = expected
 		}
 		for key, value := range meshIdentityFields(mesh) {
 			mapping[key] = value
@@ -347,7 +364,9 @@ func expandMesh(rawCfg *RawConfig) error {
 		domains[peer.Domain] = peer.ID
 	}
 	if len(domains) > 0 {
-		rawCfg.Proxy = append(rawCfg.Proxy, buildMeshEntry(mesh, domains, port))
+		entry := buildMeshEntry(mesh, domains, port)
+		entry["expected-users"] = expectations
+		rawCfg.Proxy = append(rawCfg.Proxy, entry)
 		// The rules go first so a domain the user also wrote by hand - a
 		// geosite entry, a catch-all - cannot shadow the mesh.
 		rawCfg.Rule = append(buildMeshDomainRules(domains), rawCfg.Rule...)
@@ -506,14 +525,14 @@ func meshDerivedProtocols(mesh *RawMesh) (proxy, listener map[string]any) {
 	}
 	uuid, decryption, encryption := meshTransportIdentity(mesh)
 	return map[string]any{
-			"type":       meshDerivedProtocol,
-			"uuid":       uuid,
-			"udp":        true,
-			"encryption": encryption,
-		}, map[string]any{
-			"type":       meshDerivedProtocol,
-			"decryption": decryption,
-		}
+		"type":       meshDerivedProtocol,
+		"uuid":       uuid,
+		"udp":        true,
+		"encryption": encryption,
+	}, map[string]any{
+		"type":       meshDerivedProtocol,
+		"decryption": decryption,
+	}
 }
 
 // meshEncryptionKeys derives the VLESS Encryption pair every device of a mesh
@@ -617,6 +636,9 @@ func meshPeersFromDevices(devices []RawMeshDevice) ([]meshPeer, error) {
 	seenName := make(map[string]bool, len(devices))
 	for index, device := range devices {
 		name := strings.TrimSpace(device.Name)
+		if (!meshDeviceNamePattern.MatchString(name) || seenName[name] || name == "mesh") && meshDeviceNamePattern.MatchString(device.ID) {
+			name = device.ID
+		}
 		if !meshDeviceNamePattern.MatchString(name) {
 			return nil, fmt.Errorf("mesh device %d: name %q is not a valid device name (letters, digits, . _ -, up to 63)", index, device.Name)
 		}
@@ -693,7 +715,7 @@ func meshPort(mesh *RawMesh) (int, error) {
 	if _, ok := mesh.Listener["port"]; ok {
 		return 0, errors.New("mesh: put the port on the device entries, not on the listener")
 	}
-	fallback := 0
+	own, fallback, conflict := 0, 0, false
 	for index, device := range mesh.Devices {
 		if device.Port == 0 {
 			continue
@@ -702,14 +724,18 @@ func meshPort(mesh *RawMesh) (int, error) {
 			return 0, fmt.Errorf("mesh device %d: invalid port %d", index, device.Port)
 		}
 		if mesh.DirectoryID != "" && device.ID == mesh.DirectoryID {
-			// This entry is this device: its port is the one this device
-			// serves on, and the others' are the ports it dials them at.
-			return device.Port, nil
+			own = device.Port
 		}
-		if fallback != 0 && device.Port != fallback {
-			return 0, fmt.Errorf("mesh device %d: port %d differs from the other devices' port %d; put directory-id in the block to give each device its own port", index, device.Port, fallback)
+		if fallback != 0 && fallback != device.Port {
+			conflict = true
 		}
 		fallback = device.Port
+	}
+	if own != 0 {
+		return own, nil
+	}
+	if conflict {
+		return 0, errors.New("mesh: differing ports require a matching directory-id")
 	}
 	if fallback == 0 {
 		fallback = meshDefaultPort

@@ -19,6 +19,7 @@ package hubprofile
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -182,8 +184,12 @@ type ApplyFunc func(yaml []byte) error
 
 // Client keeps one device's configuration in step with its hub.
 type Client struct {
-	config Config
-	apply  ApplyFunc
+	commitMu sync.Mutex
+	digest   [sha256.Size]byte
+	revision int64
+	applied  bool
+	config   Config
+	apply    ApplyFunc
 	// direct reaches the hub straight out; through reaches it by way of the
 	// configured proxy. Both are tried, direct first, so a hub that is only
 	// reachable one way is still reachable and a device never depends on the
@@ -276,7 +282,18 @@ func (c *Client) Start(ctx context.Context) {
 	// date, and pulling first is also what puts the local file in place for a
 	// caller that reads it.
 	if err := c.Pull(ctx); err != nil {
-		log.Warnln("[Profile] the first pull failed, running what is on disk: %s", err.Error())
+		log.Warnln("[Profile] the first pull failed: %s", err.Error())
+		var answered wayAnswered
+		if !c.config.MemoryOnly && !errors.As(err, &answered) && ctx.Err() == nil && c.apply != nil {
+			if b, readErr := os.ReadFile(c.config.filePath()); readErr == nil && len(b) > 0 && len(b) <= maxProfileLen {
+				if e := c.apply(b); e != nil {
+					log.Warnln("[Profile] saved profile rejected: %v", e)
+				} else if r := meshident.Running(); r != nil {
+					r.NoteChannelRoute("disk")
+					r.NoteApply("last-good")
+				}
+			}
+		}
 	}
 	go c.pollLoop(ctx)
 	go c.watchLoop(ctx)
@@ -383,7 +400,9 @@ func (c *Client) watch(ctx context.Context, attempt way) error {
 	// the push is never seen at all and the device waits out the poll. They
 	// are replayed through a conn wrapper instead, so the handshake costs
 	// nothing when it carries nothing and loses nothing when it does.
-	conn, br, _, err := ws.Dialer{Header: header, NetDial: attempt.dial}.Dial(ctx, target)
+	dialCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	conn, br, _, err := ws.Dialer{Header: header, NetDial: attempt.dial}.Dial(dialCtx, target)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("profile: watch dial %s over %s: %w", target, attempt.name, err)
 	}
@@ -397,6 +416,8 @@ func (c *Client) watch(ctx context.Context, attempt way) error {
 		_ = conn.Close()
 	}()
 
+	cancelRead := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer cancelRead()
 	if err := conn.SetReadDeadline(time.Now().Add(watchReadDeadline)); err != nil {
 		return err
 	}
@@ -416,6 +437,12 @@ func (c *Client) watch(ctx context.Context, attempt way) error {
 		if op != ws.OpText && op != ws.OpBinary {
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if len(data) > maxProfileLen*2 {
+			return errors.New("oversized profile frame")
+		}
 		if err := c.handleMessage(data); err != nil {
 			log.Warnln("[Profile] %s", err.Error())
 		}
@@ -433,6 +460,7 @@ func (c *Client) handleMessage(data []byte) error {
 		Type      string `json:"type"`
 		YAML      string `json:"yaml"`
 		ETag      string `json:"etag"`
+		Revision  int64  `json:"revision"`
 		UpdatedAt int64  `json:"updatedAt"`
 	}
 	if err := json.Unmarshal(data, &message); err != nil {
@@ -441,21 +469,8 @@ func (c *Client) handleMessage(data []byte) error {
 	if message.Type != "profile" || strings.TrimSpace(message.YAML) == "" {
 		return nil
 	}
-	c.mu.Lock()
-	same := message.ETag != "" && message.ETag == c.etag
-	if !same {
-		c.etag = message.ETag
-	}
-	c.mu.Unlock()
-	if same {
-		return nil
-	}
-	if err := c.applyYAML([]byte(message.YAML)); err != nil {
-		return err
-	}
-	c.clearErr()
-	log.Infoln("[Profile] applied the profile the hub pushed (etag %s)", message.ETag)
-	return nil
+	return c.commitProfile([]byte(message.YAML), message.ETag, message.Revision, "watch")
+
 }
 
 // Pull reads the profile once and applies it when it differs from the running
@@ -528,8 +543,13 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 
 	switch response.StatusCode {
 	case http.StatusNotModified:
+		c.clearErr()
+		if r := meshident.Running(); r != nil {
+			r.NoteChannelRoute(attempt.name)
+			r.NoteChannelError(nil)
+		}
 		return nil
-	case http.StatusUnauthorized:
+	case http.StatusUnauthorized, http.StatusForbidden:
 		if c.config.Token == "" && len(c.config.SigningSeed) > 0 {
 			if err := c.registerVia(ctx, attempt); err != nil {
 				return wayAnswered{err: err}
@@ -538,7 +558,7 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 		}
 		return wayAnswered{err: errors.New("profile: Hub rejected the configured credential")}
 	case http.StatusNotFound:
-		return fmt.Errorf("profile: the hub holds no profile for id %q", c.config.ID)
+		return wayAnswered{err: fmt.Errorf("profile: the hub holds no profile for id %q", c.config.ID)}
 	case http.StatusOK:
 	default:
 		// The hub answered, so this route works: a status is not a reason to
@@ -554,21 +574,16 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 		return wayAnswered{err: fmt.Errorf("profile: the pulled profile is larger than %d bytes", maxProfileLen)}
 	}
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	responseEtag := strings.TrimSpace(response.Header.Get("ETag"))
-	c.mu.Lock()
-	same := responseEtag != "" && responseEtag == c.etag
-	if !same {
-		c.etag = responseEtag
-	}
-	c.mu.Unlock()
-	if same {
-		return nil
-	}
-	if err := c.applyYAML(body); err != nil {
+	rev, _ := strconv.ParseInt(response.Header.Get("X-Mesh-Revision"), 10, 64)
+	if err := c.commitProfile(body, responseEtag, rev, attempt.name); err != nil {
 		return wayAnswered{err: err}
 	}
-	log.Infoln("[Profile] applied the profile pulled over %s (etag %s)", attempt.name, responseEtag)
 	return nil
+
 }
 
 // registerVia offers only the public signing key. The Hub still controls approval.
@@ -656,31 +671,69 @@ func (c *Client) rememberWay(index int) {
 	c.mu.Unlock()
 }
 
-// Standalone clients persist before applying so a restart uses the last pull.
+func (c *Client) commitProfile(body []byte, etag string, rev int64, route string) error {
+	c.commitMu.Lock()
+	defer c.commitMu.Unlock()
+	if len(body) == 0 || len(body) > maxProfileLen {
+		return errors.New("profile: invalid size")
+	}
+	if c.revision > 0 && rev <= c.revision {
+		return nil
+	}
+	digest := sha256.Sum256(body)
+	changed := !c.applied || digest != c.digest
+	if changed {
+		if err := c.applyYAML(body); err != nil {
+			if r := meshident.Running(); r != nil {
+				r.NoteChannelError(err)
+			}
+			return err
+		}
+		c.digest, c.applied = digest, true
+	}
+	c.mu.Lock()
+	c.etag = etag
+	c.lastErr = nil
+	c.mu.Unlock()
+	c.revision = rev
+	if r := meshident.Running(); r != nil {
+		r.NoteChannelRoute(route)
+		if changed {
+			r.NoteApply(etag)
+		}
+	}
+	if changed {
+		log.Infoln("[Profile] applied revision %d over %s", rev, route)
+	}
+	return nil
+}
+
 func (c *Client) applyYAML(body []byte) error {
 	merged := c.merge(body)
+	var staged string
 	if !c.config.MemoryOnly {
-		if err := c.saveYAML(merged); err != nil {
+		dir := filepath.Dir(c.config.filePath())
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, ".profile-*")
+		if err != nil {
+			return err
+		}
+		staged = f.Name()
+		defer os.Remove(staged)
+		_, err = f.Write(merged)
+		if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 			return err
 		}
 	}
-	if c.apply == nil {
-		return nil
+	if c.apply != nil {
+		if err := c.apply(merged); err != nil {
+			return err
+		}
 	}
-	return c.apply(merged)
-}
-
-func (c *Client) saveYAML(merged []byte) error {
-	path := c.config.filePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("profile: %w", err)
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, merged, 0o600); err != nil {
-		return fmt.Errorf("profile: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("profile: %w", err)
+	if staged != "" {
+		return os.Rename(staged, c.config.filePath())
 	}
 	return nil
 }
@@ -778,6 +831,14 @@ func (c *Client) watchURL() (string, error) {
 		return "", fmt.Errorf("profile: cannot watch %q", base)
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/watch"
+	c.mu.Lock()
+	etag := c.etag
+	c.mu.Unlock()
+	if etag != "" {
+		q := parsed.Query()
+		q.Set("etag", etag)
+		parsed.RawQuery = q.Encode()
+	}
 	return parsed.String(), nil
 }
 
@@ -801,6 +862,9 @@ func transportFor(dial func(ctx context.Context, network, address string) (net.C
 }
 
 func (c *Client) setErr(err error) {
+	if r := meshident.Running(); r != nil {
+		r.NoteChannelError(err)
+	}
 	c.mu.Lock()
 	c.lastErr = err
 	c.mu.Unlock()

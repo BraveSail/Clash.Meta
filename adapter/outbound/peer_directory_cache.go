@@ -31,7 +31,7 @@ import (
 // profiles share one cache file on a machine; the peer id is appended to it, so
 // the answers of another directory cannot be read as this one's.
 func (d *PeerDirectory) peerCacheStoragePrefix() string {
-	return "peer-directory/" + cacheKeyDigest(d.option.URL) + "/"
+	return "peer-directory/" + cacheKeyDigest(d.option.URL+"\x00"+d.option.ID+"\x00"+d.option.Token) + "/"
 }
 
 // cacheKeyDigest shortens an arbitrary URL into something a bucket key can
@@ -58,9 +58,11 @@ func cacheKeyDigest(raw string) string {
 
 // persistedPeer is what one peer's answer looks like on disk.
 type persistedPeer struct {
-	Addr string `json:"addr"`
-	Port int    `json:"port"`
-	At   int64  `json:"at"` // unix seconds, for the log line and the staleness report
+	UUID       string `json:"uuid"`
+	Encryption string `json:"encryption"`
+	Addr       string `json:"addr"`
+	Port       int    `json:"port"`
+	At         int64  `json:"at"` // unix seconds, for the log line and the staleness report
 }
 
 // loadPersistedPeers reads every answer this directory has written before, so
@@ -79,7 +81,7 @@ func (d *PeerDirectory) loadPersistedPeers() {
 			continue
 		}
 		var entry persistedPeer
-		if err := json.Unmarshal(raw, &entry); err != nil || entry.Addr == "" {
+		if err := json.Unmarshal(raw, &entry); err != nil || entry.Addr == "" || entry.Port < 1 || entry.Port > 65535 || id == d.option.ID || !usableStalePeer(time.Unix(entry.At, 0)) || (d.option.Token == "" && (entry.UUID == "" || entry.Encryption == "")) {
 			continue
 		}
 		// at is deliberately old: this is a fallback, and a lookup that
@@ -88,7 +90,7 @@ func (d *PeerDirectory) loadPersistedPeers() {
 		d.mu.Lock()
 		if _, exists := d.peers[id]; !exists {
 			d.peers[id] = cachedPeer{
-				addr: entry.Addr,
+				addr: entry.Addr, uuid: entry.UUID, encryption: entry.Encryption, persisted: true,
 				port: entry.Port,
 				self: false,
 				at:   time.Unix(entry.At, 0),
@@ -120,13 +122,13 @@ func (d *PeerDirectory) persistedPeerIDs(cache *cachefile.CacheFile, prefix stri
 // storePersistedPeer writes one answer so it survives a restart. A failure to
 // write is logged and ignored: the directory is still the source of truth and
 // the in-memory answer is already in hand.
-func (d *PeerDirectory) storePersistedPeer(id, addr string, port int) {
+func (d *PeerDirectory) storePersistedPeer(id string, p cachedPeer) {
 	cache := cachefile.Cache()
-	if cache == nil || addr == "" {
+	if cache == nil || p.addr == "" {
 		return
 	}
 	prefix := d.peerCacheStoragePrefix()
-	entry, err := json.Marshal(persistedPeer{Addr: addr, Port: port, At: time.Now().Unix()})
+	entry, err := json.Marshal(persistedPeer{Addr: p.addr, Port: p.port, UUID: p.uuid, Encryption: p.encryption, At: p.at.Unix()})
 	if err != nil {
 		return
 	}
@@ -157,6 +159,15 @@ func (d *PeerDirectory) forgetPersistedPeer(id string) {
 	}
 	prefix := d.peerCacheStoragePrefix()
 	cache.DeleteStorage(prefix + id)
+	ids := d.persistedPeerIDs(cache, prefix)
+	for i, old := range ids {
+		if old == id {
+			ids = append(ids[:i], ids[i+1:]...)
+			raw, _ := json.Marshal(ids)
+			cache.SetStorage(prefix+"index", raw)
+			break
+		}
+	}
 }
 
 // stalePeerTTL bounds how old a persisted answer may be and still be used when

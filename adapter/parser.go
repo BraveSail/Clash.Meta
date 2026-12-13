@@ -68,7 +68,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		if err != nil {
 			break
 		}
-		proxy, err = NewTailnetPeer(*tailnetPeerOption)
+		proxy, err = newTailnetPeer(*tailnetPeerOption, opt.session)
 	case "peer-directory":
 		peerDirectoryOption := &outbound.PeerDirectoryOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, peerDirectoryOption)
@@ -263,7 +263,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	return NewProxy(proxy), nil
 }
 
+func WithMeshSession(session *MeshSession) ProxyOption {
+	return func(o *proxyOption) { o.session = session }
+}
+
 type proxyOption struct {
+	session      *MeshSession
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string

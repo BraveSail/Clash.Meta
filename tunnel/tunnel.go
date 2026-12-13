@@ -654,6 +654,11 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	}
 }
 
+func MatchProxy(metadata *C.Metadata) (C.Proxy, error) {
+	proxy, _, err := match(metadata, C.RuleMatchHelper{})
+	return proxy, err
+}
+
 func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
 	configMux.RLock()
 	defer configMux.RUnlock()

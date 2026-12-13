@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
@@ -59,6 +61,8 @@ type DeviceKeys struct {
 	Signing []byte
 }
 
+var deviceKeyMu sync.Mutex
+
 // LoadOrCreateKeys answers this device's key material, creating it on first
 // use. An empty dir means the core's home directory.
 //
@@ -67,6 +71,8 @@ type DeviceKeys struct {
 // directory on every restart, which is exactly the identity churn this whole
 // design exists to avoid.
 func LoadOrCreateKeys(dir string) (DeviceKeys, error) {
+	deviceKeyMu.Lock()
+	defer deviceKeyMu.Unlock()
 	if dir == "" {
 		dir = constant.Path.HomeDir()
 	}
@@ -108,7 +114,7 @@ func LoadOrCreateKeys(dir string) (DeviceKeys, error) {
 
 func deriveKeys(stored storedKeys) (DeviceKeys, error) {
 	signing, err := base64.RawURLEncoding.DecodeString(stored.Signing)
-	if err != nil || len(signing) == 0 {
+	if err != nil || len(signing) != ed25519.SeedSize {
 		return DeviceKeys{}, fmt.Errorf("mesh: the stored signing key is not valid base64")
 	}
 	privateKey, password, _, err := encryption.GenX25519(stored.Transport)
