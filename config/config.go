@@ -404,9 +404,6 @@ type RawTLS struct {
 }
 
 type RawConfig struct {
-	// Mesh is the shared half of a set of peer-directory devices: it expands to
-	// one tailnet-peer outbound per device (see mesh.go), so `proxies` keeps
-	// naming only what a person wrote.
 	Mesh *RawMesh `yaml:"mesh,omitempty" json:"mesh,omitempty"`
 	// Hub keeps this device's configuration in step with the hub that owns
 	// it: pulled at start, and pushed whenever the dashboard saves.
@@ -632,13 +629,10 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
-	// The mesh block stands for per-device outbounds; expand it before anything
-	// reads proxies, so the rest of the parse sees what a person would have
-	// written by hand.
-	if err := expandMesh(rawCfg); err != nil {
+	candidate, err := PrepareMesh(rawCfg.Mesh, MeshBlocked(rawCfg))
+	if err != nil {
 		return nil, err
 	}
-
 	config := &Config{}
 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
 	startTime := time.Now()
@@ -691,8 +685,8 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.TLS = tlsCfg
 
-	config.MeshSession = &adapter.MeshSession{}
-	proxies, providers, err := parseProxies(rawCfg, config.MeshSession)
+	config.MeshSession = candidate
+	proxies, providers, err := parseProxies(rawCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -894,7 +888,7 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 	}, nil
 }
 
-func parseProxies(cfg *RawConfig, session *adapter.MeshSession) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
+func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
 	proxiesConfig := cfg.Proxy
@@ -917,7 +911,7 @@ func parseProxies(cfg *RawConfig, session *adapter.MeshSession) (proxies map[str
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel), adapter.WithMeshSession(session))
+		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel))
 		if err != nil {
 			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
 		}
@@ -1556,6 +1550,8 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 
 		dnsCfg.FakeIPSkipper = skipper
 		dnsCfg.FakeIPTTL = cfg.FakeIPTTL
+	}
+	if cfg.EnhancedMode == C.DNSFakeIP || rawCfg.Mesh != nil && (dnsCfg.FakeIPRange.IsValid() || dnsCfg.FakeIPRange6.IsValid()) {
 
 		if dnsCfg.FakeIPRange.IsValid() {
 			pool, err := fakeip.New(fakeip.Options{

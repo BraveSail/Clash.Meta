@@ -63,12 +63,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewVmess(*vmessOption)
 	case "tailnet-peer":
-		tailnetPeerOption := &TailnetPeerOption{BasicOption: basicOption}
-		err = decoder.Decode(mapping, tailnetPeerOption)
-		if err != nil {
-			break
-		}
-		proxy, err = newTailnetPeer(*tailnetPeerOption, opt.session)
+		return nil, fmt.Errorf("mesh: managed peers cannot be assigned to proxy chains or groups")
 	case "peer-directory":
 		peerDirectoryOption := &outbound.PeerDirectoryOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, peerDirectoryOption)
@@ -263,12 +258,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 	return NewProxy(proxy), nil
 }
 
-func WithMeshSession(session *MeshSession) ProxyOption {
-	return func(o *proxyOption) { o.session = session }
-}
-
 type proxyOption struct {
-	session      *MeshSession
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string

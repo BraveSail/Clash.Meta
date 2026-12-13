@@ -2,6 +2,7 @@ package listener
 
 import (
 	"fmt"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"net"
 	"strconv"
 	"strings"
@@ -107,6 +108,7 @@ func SetBindAddress(host string) {
 func ReCreateHTTP(port int, tunnel C.Tunnel) {
 	httpMux.Lock()
 	defer httpMux.Unlock()
+	meshclaims.ReservePort("HTTP", port)
 
 	var err error
 	defer func() {
@@ -141,6 +143,7 @@ func ReCreateHTTP(port int, tunnel C.Tunnel) {
 func ReCreateSocks(port int, tunnel C.Tunnel) {
 	socksMux.Lock()
 	defer socksMux.Unlock()
+	meshclaims.ReservePort("Socks", port)
 
 	var err error
 	defer func() {
@@ -200,6 +203,7 @@ func ReCreateSocks(port int, tunnel C.Tunnel) {
 func ReCreateRedir(port int, tunnel C.Tunnel) {
 	redirMux.Lock()
 	defer redirMux.Unlock()
+	meshclaims.ReservePort("Redir", port)
 
 	var err error
 	defer func() {
@@ -265,6 +269,7 @@ func ReCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) {
 		}
 	}
 
+	meshclaims.ReserveAddress("ShadowSocks", ssConfig.Listen)
 	shouldIgnore := false
 
 	if shadowSocksListener != nil {
@@ -317,6 +322,7 @@ func ReCreateVmess(vmessConfig string, tunnel C.Tunnel) {
 		}
 	}
 
+	meshclaims.ReserveAddress("Vmess", vsConfig.Listen)
 	shouldIgnore := false
 
 	if vmessListener != nil {
@@ -355,6 +361,7 @@ func ReCreateTuic(config LC.TuicServer, tunnel C.Tunnel) {
 		LastTuicConf = config
 		tuicMux.Unlock()
 	}()
+	meshclaims.ReserveAddress("Tuic", config.Listen)
 	shouldIgnore := false
 
 	var err error
@@ -397,6 +404,7 @@ func ReCreateTuic(config LC.TuicServer, tunnel C.Tunnel) {
 func ReCreateTProxy(port int, tunnel C.Tunnel) {
 	tproxyMux.Lock()
 	defer tproxyMux.Unlock()
+	meshclaims.ReservePort("TProxy", port)
 
 	var err error
 	defer func() {
@@ -443,6 +451,7 @@ func ReCreateTProxy(port int, tunnel C.Tunnel) {
 func ReCreateMixed(port int, tunnel C.Tunnel) {
 	mixedMux.Lock()
 	defer mixedMux.Unlock()
+	meshclaims.ReservePort("Mixed", port)
 
 	var err error
 	defer func() {

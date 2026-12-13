@@ -16,6 +16,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/loopback"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/nat"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/proxydialer"
@@ -287,13 +288,66 @@ func needLookupIP(metadata *C.Metadata) bool {
 	return resolver.MappingEnabled() && metadata.Host == "" && metadata.DstIP.IsValid()
 }
 
+func meshRoute(m *C.Metadata) (C.Proxy, bool, error) {
+	v := meshclaims.Current()
+	for _, host := range []string{m.Host, m.SniffHost} {
+		if v.IsControl(host, m.DstPort) && m.NetWork == C.TCP {
+			control, ok := v.Control.(C.Proxy)
+			if !ok || m.SpecialProxy != "" {
+				return nil, true, meshclaims.ErrRecursive
+			}
+			m.Host = v.ControlHost
+			m.SniffHost = ""
+			m.DNSMode = C.DNSFakeIP
+			return control, true, nil
+		}
+		state, _, err := v.Lookup(host)
+		if state == meshclaims.NotMine {
+			continue
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		if m.Type == C.INNER || m.SpecialProxy != "" {
+			return nil, true, meshclaims.ErrRecursive
+		}
+		p, ok := v.Route.(C.Proxy)
+		if !ok {
+			return nil, true, meshclaims.ErrPending
+		}
+		m.Host = meshclaims.Name(host)
+		m.SniffHost = ""
+		m.DNSMode = C.DNSFakeIP
+		return p, true, nil
+	}
+	return nil, false, nil
+}
+
+func reservedTarget(m *C.Metadata) bool {
+	return meshclaims.Owns(m.Host) || m.NetWork == C.TCP && meshclaims.Current().IsControl(m.Host, m.DstPort)
+}
 func preHandleMetadata(metadata *C.Metadata) error {
+	if reservedTarget(metadata) {
+		return nil
+	}
+	if metadata.DstIP.IsValid() && resolver.IsFakeIP(metadata.DstIP) {
+		if host, ok := resolver.FindHostByIP(metadata.DstIP); ok && meshclaims.Owns(host) {
+			metadata.Host = host
+			metadata.DNSMode = C.DNSFakeIP
+			metadata.DstIP = netip.Addr{}
+			return nil
+		}
+	}
 	// preprocess enhanced-mode metadata
 	if needLookupIP(metadata) {
 		host, exist := resolver.FindHostByIP(metadata.DstIP)
 		if exist {
 			metadata.Host = host
 			metadata.DNSMode = C.DNSMapping
+			if reservedTarget(metadata) {
+				metadata.DNSMode = C.DNSFakeIP
+				return nil
+			}
 			if resolver.IsFakeIP(metadata.DstIP) {
 				// only clear dstIP if it is confirmed to be a fake IP
 				metadata.DstIP = netip.Addr{}
@@ -316,6 +370,9 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
+	if p, owned, e := meshRoute(metadata); owned {
+		return p, nil, e
+	}
 	if metadata.SpecialProxy != "" {
 		var exist bool
 		proxy, exist = proxies[metadata.SpecialProxy]
@@ -432,16 +489,32 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+	checked := metadata.Clone()
+	if err := preHandleMetadata(checked); err != nil {
 		packet.Drop()
 		log.Debugln("[Metadata PreHandle] error: %s", err)
 		return
 	}
 
 	key := packet.Key()
+	if _, owned, err := meshRoute(checked); owned {
+		if err != nil {
+			packet.Drop()
+			log.Warnln("[Mesh] UDP: %v", err)
+			return
+		}
+		view := meshclaims.Current()
+		state, id, err := view.Lookup(checked.Host)
+		if err != nil || state != meshclaims.Claimed {
+			packet.Drop()
+			return
+		}
+		target := view.Members[id]
+		key += fmt.Sprintf("\x00mesh/%s/%s/%s/%d/%d", checked.Host, id, target.Addr, target.Port, checked.DstPort)
+	}
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
-		if sniffingEnable && snifferDispatcher.Enable() {
+		if !meshclaims.Owns(checked.Host) && sniffingEnable && snifferDispatcher.Enable() {
 			return snifferDispatcher.UDPSniff(packet, sender)
 		}
 		return sender
@@ -480,6 +553,9 @@ func handleUDPConn(packet C.PacketAdapter) {
 
 			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
 
+			if proxy.Type() == C.TailnetPeer {
+				dialMetadata.DstIP = netip.MustParseAddr("127.0.0.1")
+			}
 			sender.AddMapping(originMetadata, dialMetadata)
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
@@ -526,7 +602,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	conn := connCtx.Conn()
 	conn.ResetPeeked() // reset before sniffer
-	if sniffingEnable && snifferDispatcher.Enable() {
+	if !reservedTarget(metadata) && sniffingEnable && snifferDispatcher.Enable() {
 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
 		if snifferDispatcher.TCPSniff(conn, metadata) {
@@ -560,7 +636,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}
 
 	dialMetadata := metadata
-	if len(metadata.Host) > 0 {
+	if len(metadata.Host) > 0 && !reservedTarget(metadata) {
 		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
 			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
 				dialMetadata.DstIP = dstIp
@@ -637,7 +713,7 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
 
 func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 	switch {
-	case metadata.SpecialProxy != "":
+	case metadata.SpecialProxy != "" || reservedTarget(metadata):
 		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
 	case rule != nil:
 		if rule.Payload() != "" {
@@ -655,6 +731,9 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 }
 
 func MatchProxy(metadata *C.Metadata) (C.Proxy, error) {
+	if p, owned, e := meshRoute(metadata); owned {
+		return p, e
+	}
 	proxy, _, err := match(metadata, C.RuleMatchHelper{})
 	return proxy, err
 }

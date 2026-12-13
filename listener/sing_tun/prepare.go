@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/log"
 
@@ -20,6 +21,9 @@ func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, 
 	case N.NetworkICMP: // our fork only send those type to PrepareConnection now
 		// An echo is a connection like any other: if the rules pick an outbound
 		// that can carry it, hand the packet over instead of answering it here.
+		if host, ok := resolver.FindHostByIP(destination.Addr); ok && meshclaims.Owns(host) && h.DisableICMPForwarding {
+			return nil, meshclaims.ErrUnreachable
+		}
 		if !h.DisableICMPForwarding {
 			if proxied := h.prepareICMPProxy(context.Background(), source, destination, routeContext, timeout); proxied != nil {
 				return proxied, nil

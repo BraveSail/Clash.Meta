@@ -21,11 +21,11 @@ type ResolverEnhancer struct {
 }
 
 func (h *ResolverEnhancer) FakeIPEnabled() bool {
-	return h.mode == C.DNSFakeIP
+	return h.mode == C.DNSFakeIP || h.fakeIPPool != nil || h.fakeIPPool6 != nil
 }
 
 func (h *ResolverEnhancer) MappingEnabled() bool {
-	return h.mode == C.DNSFakeIP || h.mode == C.DNSMapping
+	return h.FakeIPEnabled() || h.mode == C.DNSMapping
 }
 
 func (h *ResolverEnhancer) IsExistFakeIP(ip netip.Addr) bool {
@@ -175,7 +175,7 @@ func NewEnhancer(cfg EnhancerConfig) *ResolverEnhancer {
 		useHosts: cfg.UseHosts,
 	}
 
-	if cfg.EnhancedMode != C.DNSNormal {
+	if cfg.EnhancedMode != C.DNSNormal || cfg.FakeIPPool != nil || cfg.FakeIPPool6 != nil {
 		e.fakeIPPool = cfg.FakeIPPool
 		if cfg.IPv6 {
 			e.fakeIPPool6 = cfg.FakeIPPool6

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/meshclaims"
 )
 
 // proxyDialer reaches a host through an HTTP proxy's CONNECT tunnel.
@@ -51,17 +52,20 @@ func newProxyDialer(rawProxyURL string) (*proxyDialer, error) {
 	if parsed.Host == "" {
 		return nil, fmt.Errorf("profile: proxy url %q names no host", raw)
 	}
-	if !strings.Contains(parsed.Host, ":") {
+	if err := dialer.ValidateControlProxy(parsed); err != nil {
+		return nil, err
+	}
+	if parsed.Port() == "" {
 		port := "80"
 		if parsed.Scheme == "https" {
 			port = "443"
 		}
-		parsed.Host = net.JoinHostPort(parsed.Host, port)
+		parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
 	}
 	return &proxyDialer{
 		proxy: parsed,
 		direct: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
+			return dialer.ControlProxyDial(ctx, network, address)
 		},
 	}, nil
 }
@@ -73,6 +77,10 @@ func newProxyDialer(rawProxyURL string) (*proxyDialer, error) {
 func (p *proxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("profile: a proxy tunnel carries tcp, not %s", network)
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || meshclaims.Owns(host) {
+		return nil, meshclaims.ErrRecursive
 	}
 	conn, err := p.direct(ctx, "tcp", p.proxy.Host)
 	if err != nil {

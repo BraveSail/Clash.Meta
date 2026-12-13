@@ -16,26 +16,6 @@ import (
 // hang the start.
 const meshDiscoveryTimeout = 8 * time.Second
 
-// meshDiscovery is the directory's answer for a mesh block that lists no
-// device, read before the configuration is parsed.
-//
-// It is carried on the block itself because the expansion runs on the apply
-// path: the core is about to rebuild every outbound, and a request made there
-// holds that switch up - and with it every live connection - for as long as the
-// directory takes to answer. The expansion therefore reads this answer instead
-// of asking again.
-type meshDiscovery struct {
-	devices []RawMeshDevice
-	// err is why the directory could not be read. It is kept rather than
-	// dropped so the expansion warns once, where it has always warned, instead
-	// of making the same request a second time inside the parse.
-	err error
-}
-
-// meshDiscoveryNeeded says whether a block takes its devices from the directory:
-// it lists none, the app has not resolved them, and it names a directory with a
-// token to read it with. Every other block is left alone, so a request is only
-// ever made for a block that asks for one.
 func meshDiscoveryNeeded(mesh *RawMesh) bool {
 	return mesh != nil && !mesh.DirectoryResolved && meshDiscoveryConfigured(mesh)
 }
@@ -122,53 +102,26 @@ func meshDevicesFromNodes(mesh *RawMesh, nodes []outbound.DirectoryNode) []RawMe
 	return devices
 }
 
-// ResolveMeshDiscovery reads the devices a mesh block takes from its peer
-// directory, before the configuration that carries the block is parsed.
-//
-// A caller that reads the list first gets a parse that touches no network, which
-// is what a pushed profile needs: the hub hands a whole configuration over, and
-// the parse runs on the apply path, so a request made during it holds the switch
-// to the new configuration up - and every connection the old one held with it -
-// for as long as the directory takes to answer.
-//
-// A block that lists its devices, or one the app already resolved, is left
-// alone: neither asks the directory for anything.
-//
-// A directory that cannot be read is recorded, not treated as fatal: the same
-// file loads a moment later when the reset stops happening, and refusing it
-// took the whole device down over one lost packet. The parse then warns and
-// expands with no device, exactly as it did when it made the request itself.
-// The error is returned so the caller can report it; ignoring it costs the mesh
-// its devices for this parse, not the configuration.
-func ResolveMeshDiscovery(ctx context.Context, rawCfg *RawConfig) error {
-	if rawCfg == nil || !meshDiscoveryNeeded(rawCfg.Mesh) {
+func ResolveMeshDiscovery(ctx context.Context, raw *RawConfig) error {
+	if raw == nil || !meshDiscoveryNeeded(raw.Mesh) {
 		return nil
 	}
-	mesh := rawCfg.Mesh
-	devices, err := DiscoverMeshDevices(ctx, mesh)
-	// Recorded even on failure: the answer, or the reason there is none, is
-	// what the expansion reads, so the request is made once and not again
-	// inside the parse.
-	mesh.discovery = &meshDiscovery{devices: devices, err: err}
-	return err
+	devices, err := DiscoverMeshDevices(ctx, raw.Mesh)
+	if err != nil {
+		return err
+	}
+	raw.Mesh.Devices = devices
+	raw.Mesh.DirectoryResolved = true
+	return nil
 }
 
-// ParseWithMeshDiscovery parses a configuration the way Parse does, having first
-// read the peer directory for a mesh block that lists no device.
-//
-// It is the entry a caller holding a whole configuration - the hub path above
-// all - uses in place of Parse, so the one request a mesh needs is made before
-// the parse rather than during it.
 func ParseWithMeshDiscovery(ctx context.Context, buf []byte) (*Config, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	rawCfg, err := UnmarshalRawConfig(buf)
 	if err != nil {
 		return nil, err
-	}
-	if err := ResolveMeshDiscovery(ctx, rawCfg); err != nil {
-		// Not fatal, and deliberately not warned about here: the expansion
-		// warns where it always has - as it proceeds with no device - so the
-		// message is written in one place and reads the same either way.
-		log.Debugln("[Mesh] %v", err)
 	}
 	return ParseRawConfig(rawCfg)
 }

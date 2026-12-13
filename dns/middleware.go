@@ -7,6 +7,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/component/fakeip"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	icontext "github.com/metacubex/mihomo/context"
@@ -152,7 +153,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 			q := r.Question[0]
 
 			host := strings.TrimRight(q.Name, ".")
-			if skipper.ShouldSkipped(host) {
+			if skipper != nil && skipper.ShouldSkipped(host) {
 				return next(ctx, r)
 			}
 
@@ -232,6 +233,31 @@ func compose(middlewares []middleware, endpoint handler) handler {
 
 func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
 	var middlewares []middleware
+	middlewares = append(middlewares, func(next handler) handler {
+		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+			view := meshclaims.Current()
+			for _, q := range r.Question {
+				state, _, err := view.Lookup(q.Name)
+				if state == meshclaims.NotMine {
+					continue
+				}
+				if len(r.Question) != 1 || err != nil {
+					return new(D.Msg).SetRcode(r, D.RcodeServerFailure), nil
+				}
+				if q.Qtype != D.TypeA && q.Qtype != D.TypeAAAA {
+					return handleMsgWithEmptyAnswer(r), nil
+				}
+				query := r.Copy()
+				query.Question[0].Name = D.Fqdn(meshclaims.Name(q.Name))
+				reply, err := withFakeIP(nil, mapper.fakeIPPool, mapper.fakeIPPool6, 1)(nil)(ctx, query)
+				if reply != nil {
+					reply.Question = r.Question
+				}
+				return reply, err
+			}
+			return next(ctx, r)
+		}
+	})
 
 	if mapper.useHosts {
 		middlewares = append(middlewares, withHosts(mapper.mapping))

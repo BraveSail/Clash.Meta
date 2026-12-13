@@ -213,6 +213,9 @@ func main() {
 		options = append(options, hub.WithSecret(secret))
 	}
 
+	if err := executor.SetMeshListening(true); err != nil {
+		log.Fatalln("mesh: %v", err)
+	}
 	if err := hub.Parse(configBytes, options...); err != nil {
 		log.Fatalln("Parse config error: %s", err.Error())
 	}
@@ -240,9 +243,8 @@ func main() {
 	// its file once, so a box running it alone can only be reconfigured by
 	// hand and by restart.
 	stopProfile := startHubProfile()
-	defer stopProfile()
-
 	defer executor.Shutdown()
+	defer stopProfile()
 
 	termSign := make(chan os.Signal, 1)
 	hupSign := make(chan os.Signal, 1)

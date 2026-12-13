@@ -26,6 +26,7 @@ import (
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/mesh"
 	meshident "github.com/metacubex/mihomo/component/mesh"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/peerdirectory"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -159,10 +160,13 @@ type PeerDirectory struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	mu         sync.Mutex
-	etag       string
-	addr       string
-	lastInject time.Time
+	mu           sync.Mutex
+	etag         string
+	addr         string
+	lastInject   time.Time
+	trailing     *time.Timer
+	networkEpoch uint64
+	probeMu      sync.Mutex
 	// underlayAddr is the address of the network carrying traffic; only
 	// Android maintains it (see peer_directory_underlay_android.go).
 	underlayAddr      netip.Addr
@@ -251,12 +255,12 @@ func PreparePeerDirectory(option PeerDirectoryOption) (*PeerDirectory, error) {
 		}
 		ways = append(ways, directoryWay{
 			name:   "proxy",
-			client: &http.Client{Timeout: timeout, Transport: proxyTransport},
+			client: &http.Client{Timeout: timeout, CheckRedirect: rejectControlRedirect, Transport: proxyTransport},
 		})
 	}
 	ways = append(ways, directoryWay{
 		name:   "direct",
-		client: &http.Client{Timeout: timeout, Transport: directoryTransport()},
+		client: &http.Client{Timeout: timeout, CheckRedirect: rejectControlRedirect, Transport: directoryTransport()},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	heartbeat := peerDirectoryDefaultHeartbeat
@@ -325,7 +329,7 @@ func directoryTransport() *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
+			return dialer.ControlDial(ctx, network, address)
 		},
 	}
 }
@@ -348,6 +352,10 @@ func directoryProxyTransport(rawProxyURL string) (*http.Transport, error) {
 		return nil, fmt.Errorf("peer-directory: proxy url %q names no host", rawProxyURL)
 	}
 	transport := directoryTransport()
+	if err := dialer.ValidateControlProxy(proxyURL); err != nil {
+		return nil, err
+	}
+	transport.DialContext = dialer.ControlProxyDial
 	transport.Proxy = http.ProxyURL(proxyURL)
 	return transport, nil
 }
@@ -372,6 +380,9 @@ func (d *PeerDirectory) do(ctx context.Context, build func() (*http.Request, err
 		request, err := build()
 		if err != nil {
 			return nil, err
+		}
+		if e := meshclaims.CheckControl(request.URL.Hostname()); e != nil {
+			return nil, e
 		}
 		response, err := way.client.Do(request)
 		if err == nil {
@@ -540,7 +551,16 @@ func endpointOf(p cachedPeer, source string) Endpoint {
 }
 
 func (d *PeerDirectory) fetchEndpoint(ctx context.Context, id string) (Endpoint, error) {
+	d.mu.Lock()
+	epoch := d.networkEpoch
+	d.mu.Unlock()
 	answer, err := d.lookup(ctx, id)
+	d.mu.Lock()
+	stale := epoch != d.networkEpoch
+	d.mu.Unlock()
+	if stale || ctx.Err() != nil || d.ctx.Err() != nil {
+		return Endpoint{}, context.Canceled
+	}
 	if err != nil {
 		if errors.Is(err, errPeerMissing) {
 			d.ForgetPeer(id)
@@ -559,10 +579,16 @@ func (d *PeerDirectory) fetchEndpoint(ctx context.Context, id string) (Endpoint,
 	}
 	d.persistMu.Lock()
 	defer d.persistMu.Unlock()
-	if d.ctx.Err() != nil {
-		return Endpoint{}, d.ctx.Err()
+	if d.ctx.Err() != nil || ctx.Err() != nil {
+		return Endpoint{}, context.Canceled
 	}
-	d.storePeer(id, p)
+	d.mu.Lock()
+	if d.networkEpoch != epoch {
+		d.mu.Unlock()
+		return Endpoint{}, context.Canceled
+	}
+	d.peers[id] = p
+	d.mu.Unlock()
 	if self {
 		d.forgetPersistedPeer(id)
 	} else {
@@ -571,19 +597,6 @@ func (d *PeerDirectory) fetchEndpoint(ctx context.Context, id string) (Endpoint,
 	return endpointOf(p, "directory"), nil
 }
 
-func (d *PeerDirectory) storePeer(id string, entry cachedPeer) {
-	d.mu.Lock()
-	if d.peers == nil {
-		d.peers = map[string]cachedPeer{}
-	}
-	d.peers[id] = entry
-	d.mu.Unlock()
-}
-
-// ForgetPeer drops what this directory holds for [id], so the next question is
-// answered by the directory rather than by the answer just proven wrong. A dial
-// that failed is the signal: it calls this through the outbound that owns the
-// record, and the next dial then asks instead of repeating the failure.
 func (d *PeerDirectory) ForgetEndpoint(id string, ep Endpoint) {
 	d.persistMu.Lock()
 	defer d.persistMu.Unlock()
@@ -694,7 +707,7 @@ func (d *PeerDirectory) lookup(ctx context.Context, id string) (directoryAnswer,
 		return directoryAnswer{}, err
 	}
 	node, ok := payload.Nodes[id]
-	if !ok || node.Addr == "" || node.Port < 1 || node.Port > 65535 {
+	if !ok || d.option.Token == "" && node.ID != "" && node.ID != id || node.Addr == "" || node.Port < 1 || node.Port > 65535 {
 		return directoryAnswer{}, fmt.Errorf("%w: %q", errPeerMissing, id)
 	}
 	return directoryAnswer{
@@ -875,6 +888,7 @@ func (d *PeerDirectory) ensureRegistered(ctx context.Context) {
 }
 
 func (d *PeerDirectory) report(ctx context.Context, addr string) {
+	started := meshclaims.Current()
 	d.ensureRegistered(ctx)
 	payload := map[string]any{
 		"id":   d.option.ID,
@@ -962,6 +976,11 @@ func (d *PeerDirectory) report(ctx context.Context, addr string) {
 		d.resetWarning()
 		d.noteReport(payload.Addr)
 	default:
+		if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized {
+			if v := meshclaims.Current(); v != nil && started == v && d.ctx.Err() == nil && v.Self == d.option.ID && v.Scope == d.option.URL+"\x00"+d.option.ID+"\x00"+d.option.Encryption {
+				meshclaims.Withdraw(v)
+			}
+		}
 		d.logFailure("report rejected with %d", response.StatusCode)
 	}
 }
@@ -1152,24 +1171,45 @@ func (d *PeerDirectory) resetWarning() {
 // reason a report leaves the machine, and the app knows about an interface
 // switch before the next poll does.
 func (d *PeerDirectory) InjectNetworkChange() {
-	// A route change is a burst, not one event: the platform reports every route
-	// the change touches, and each report would ask the directory the same
-	// question. One answer per few seconds is the same answer.
 	d.mu.Lock()
-	if !d.lastInject.IsZero() && time.Since(d.lastInject) < 3*time.Second {
+	if d.ctx.Err() != nil {
 		d.mu.Unlock()
 		return
 	}
-	d.lastInject = time.Now()
+	d.networkEpoch++
+	epoch := d.networkEpoch
 	for k, v := range d.peers {
 		v.refresh = true
 		d.peers[k] = v
 	}
+	if d.trailing != nil {
+		d.trailing.Stop()
+		d.trailing = nil
+	}
+	delay := 3*time.Second - time.Since(d.lastInject)
+	if delay > 0 {
+		d.trailing = time.AfterFunc(delay, func() { d.networkChanged(epoch) })
+		d.mu.Unlock()
+		return
+	}
+	d.lastInject = time.Now()
 	d.mu.Unlock()
-	// Refresh the underlay answer first: a network change is exactly when the
-	// interface carrying traffic moves, and the report that follows should name
-	// the new one rather than wait for the next probe.
-	go func() { d.refreshUnderlayInterface("network change"); d.maybeReport(true) }()
+	go d.networkChanged(epoch)
+}
+
+func (d *PeerDirectory) networkChanged(epoch uint64) {
+	d.mu.Lock()
+	if d.ctx.Err() != nil || epoch != d.networkEpoch {
+		d.mu.Unlock()
+		return
+	}
+	d.lastInject = time.Now()
+	d.mu.Unlock()
+	for _, w := range d.ways {
+		w.client.CloseIdleConnections()
+	}
+	d.refreshUnderlayInterface("network change")
+	d.maybeReport(true)
 }
 
 func (d *PeerDirectory) Addr() string {
@@ -1196,9 +1236,28 @@ func (d *PeerDirectory) ListenPacketContext(_ context.Context, _ *C.Metadata) (C
 
 func (d *PeerDirectory) Close() error {
 	d.cancel()
+	d.mu.Lock()
+	d.networkEpoch++
+	if d.trailing != nil {
+		d.trailing.Stop()
+		d.trailing = nil
+	}
+	d.mu.Unlock()
 	for _, way := range d.ways {
 		way.client.CloseIdleConnections()
 	}
 	peerdirectory.Unregister(d.option.Name, d)
 	return nil
+}
+
+func rejectControlRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+func (d *PeerDirectory) DialPeer(ctx context.Context, ep netip.AddrPort) (net.Conn, error) {
+	if dialer.IsLocalAddress(ep.Addr()) {
+		return nil, errors.New("mesh: local or virtual peer endpoint refused")
+	}
+	_, name := d.underlay()
+	if name != "" && isVirtualInterfaceName(name) {
+		return nil, errors.New("mesh: tunnel interface refused")
+	}
+	return dialer.PhysicalDial(ctx, "tcp", ep, name)
 }

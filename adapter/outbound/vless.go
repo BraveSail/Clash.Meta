@@ -56,6 +56,7 @@ type Vless struct {
 }
 
 type VlessOption struct {
+	FixedUDP bool `proxy:"-"`
 	BasicOption
 	Name              string            `proxy:"name"`
 	Server            string            `proxy:"server"`
@@ -471,13 +472,15 @@ func NewVless(option VlessOption) (*Vless, error) {
 		}
 	}
 
-	switch option.PacketEncoding {
-	case "packetaddr", "packet":
-		option.PacketAddr = true
-		option.XUDP = false
-	default: // https://github.com/XTLS/Xray-core/pull/1567#issuecomment-1407305458
-		if !option.PacketAddr {
-			option.XUDP = true
+	if !option.FixedUDP {
+		switch option.PacketEncoding {
+		case "packetaddr", "packet":
+			option.PacketAddr = true
+			option.XUDP = false
+		default: // https://github.com/XTLS/Xray-core/pull/1567#issuecomment-1407305458
+			if !option.PacketAddr {
+				option.XUDP = true
+			}
 		}
 	}
 	if option.XUDP {

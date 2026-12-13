@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
@@ -31,7 +33,8 @@ import (
 )
 
 var (
-	uiPath = ""
+	uiPath       = ""
+	controllerMu sync.Mutex
 
 	httpServer *http.Server
 	tlsServer  *http.Server
@@ -90,15 +93,43 @@ func (c Cors) Apply(r chi.Router) {
 }
 
 func ReCreateServer(cfg *Config) {
-	go start(cfg)
-	go startTLS(cfg)
-	go startUnix(cfg)
+	controllerMu.Lock()
+	defer controllerMu.Unlock()
+	meshclaims.ReserveAddress("controller", cfg.Addr)
+	meshclaims.ReserveAddress("controller-tls", cfg.TLSAddr)
+	start(cfg)
+	startTLS(cfg)
+	startUnix(cfg)
 	if inbound.SupportNamedPipe {
-		go startPipe(cfg)
+		startPipe(cfg)
 	}
 }
 
+type readyListener struct {
+	net.Listener
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (l *readyListener) signal() { l.once.Do(func() { close(l.ready) }) }
+func (l *readyListener) Accept() (net.Conn, error) {
+	l.signal()
+	return l.Listener.Accept()
+}
+func serveController(server *http.Server, l net.Listener) {
+	ready := &readyListener{Listener: l, ready: make(chan struct{})}
+	go func() {
+		defer ready.signal()
+		if err := server.Serve(ready); err != nil && err != http.ErrServerClosed {
+			log.Errorln("External controller: %v", err)
+		}
+	}()
+	<-ready.ready
+}
+
 func SetUIPath(path string) {
+	controllerMu.Lock()
+	defer controllerMu.Unlock()
 	uiPath = C.Path.Resolve(path)
 }
 
@@ -182,7 +213,7 @@ func start(cfg *Config) {
 			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 		}
 		httpServer = server
-		_ = server.Serve(l)
+		serveController(server, l)
 	}
 }
 
@@ -210,6 +241,12 @@ func startTLS(cfg *Config) {
 		}
 
 		log.Infoln("RESTful API tls listening at: %s", l.Addr().String())
+		ready := false
+		defer func() {
+			if !ready {
+				l.Close()
+			}
+		}()
 		tlsConfig := &tls.Config{Time: ntp.Now}
 		tlsConfig.NextProtos = []string{"h2", "http/1.1"}
 		tlsConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -240,10 +277,9 @@ func startTLS(cfg *Config) {
 		server := &http.Server{
 			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
 		}
+		ready = true
 		tlsServer = server
-		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
-			log.Errorln("External controller tls serve error: %s", err)
-		}
+		serveController(server, tls.NewListener(l, tlsConfig))
 	}
 }
 
@@ -289,9 +325,7 @@ func startUnix(cfg *Config) {
 			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 		}
 		unixServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller unix serve error: %s", err)
-		}
+		serveController(server, l)
 	}
 }
 
@@ -320,9 +354,7 @@ func startPipe(cfg *Config) {
 			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
 		}
 		pipeServer = server
-		if err = server.Serve(l); err != nil {
-			log.Errorln("External controller pipe serve error: %s", err)
-		}
+		serveController(server, l)
 	}
 }
 

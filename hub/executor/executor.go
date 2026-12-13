@@ -21,6 +21,7 @@ import (
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/keepalive"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/profile"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -88,20 +89,50 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 }
 
 // ApplyConfig dispatch configure to all parts without ExternalController
-func ApplyConfig(cfg *config.Config, force bool) {
+var meshListening bool
+var bootstrapOnce sync.Once
+
+func SetMeshListening(enabled bool) error {
 	mux.Lock()
 	defer mux.Unlock()
-	log.SetLevel(cfg.General.LogLevel)
-	if activeMesh != cfg.MeshSession {
-		if activeMesh != nil {
-			activeMesh.Close()
-		}
-		activeMesh = cfg.MeshSession
-		if activeMesh != nil {
-			activeMesh.Activate()
-		}
+	if err := activeMesh.Listen(enabled); err != nil {
+		return err
 	}
+	if !enabled {
+		meshclaims.CloseConnections()
+	}
+	meshListening = enabled
+	return nil
+}
 
+func commitMesh(next *adapter.MeshSession, persist func() error) error {
+	if next == nil {
+		next = &adapter.MeshSession{}
+	}
+	if err := next.Commit(activeMesh, meshListening || os.Getenv("MESH_STANDALONE") == "1", persist); err != nil {
+		if next != activeMesh {
+			next.Close()
+		}
+		return err
+	}
+	activeMesh = next
+	return nil
+}
+func ApplyMesh(next *adapter.MeshSession, persist func() error) error {
+	mux.Lock()
+	defer mux.Unlock()
+	return commitMesh(next, persist)
+}
+func ApplyConfig(cfg *config.Config, force bool) error { return ApplyStaged(cfg, force, nil) }
+
+func ApplyStaged(cfg *config.Config, force bool, persist func() error) error {
+	mux.Lock()
+	defer mux.Unlock()
+	bootstrapOnce.Do(func() { dialer.SetBootstrapDNS(config.DefaultRawConfig().DNS.DefaultNameserver) })
+	if err := commitMesh(cfg.MeshSession, persist); err != nil {
+		return err
+	}
+	log.SetLevel(cfg.General.LogLevel)
 	tunnel.OnSuspend()
 
 	ca.ResetCertificate()
@@ -127,6 +158,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	// listeners to the app's startListener, which binds the same profile and
 	// would otherwise fight this one for the port.
 	if os.Getenv("MESH_STANDALONE") == "1" {
+		inbound.SetAccessLists(cfg.General.LanAllowedIPs, cfg.General.LanDisAllowedIPs)
 		listener.PatchInboundListeners(cfg.Listeners, tunnel.Tunnel, true)
 	}
 	//updateTun(cfg.General) // tun should not care "force"
@@ -144,6 +176,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	return nil
 }
 
 func initInnerTcp() {
@@ -558,6 +591,8 @@ func updateIPTables(cfg *config.Config) {
 
 func Shutdown() {
 	mux.Lock()
+	meshclaims.Publish(nil)
+	meshListening = false
 	if activeMesh != nil {
 		activeMesh.Close()
 		activeMesh = nil

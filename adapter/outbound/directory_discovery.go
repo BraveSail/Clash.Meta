@@ -54,7 +54,7 @@ func FetchDirectoryNodes(ctx context.Context, rawURL, token string, timeout time
 	if token != "" {
 		request.Header.Set("authorization", "Bearer "+token)
 	}
-	client := &http.Client{Timeout: timeout, Transport: directoryTransport()}
+	client := &http.Client{Timeout: timeout, CheckRedirect: rejectControlRedirect, Transport: directoryTransport()}
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
@@ -69,11 +69,11 @@ func FetchDirectoryNodes(ctx context.Context, rawURL, token string, timeout time
 	}
 	var payload struct {
 		Nodes []struct {
-			ID       string `json:"id"`
-			Addr     string `json:"addr"`
-			Port     int    `json:"port"`
-			Hostname string `json:"hostname"`
-			Alias    string `json:"alias"`
+			ID         string `json:"id"`
+			Addr       string `json:"addr"`
+			Port       int    `json:"port"`
+			Hostname   string `json:"hostname"`
+			Alias      string `json:"alias"`
 			Domain     string `json:"domain"`
 			UUID       string `json:"uuid"`
 			Encryption string `json:"encryption"`
@@ -90,10 +90,10 @@ func FetchDirectoryNodes(ctx context.Context, rawURL, token string, timeout time
 			continue
 		}
 		nodes = append(nodes, DirectoryNode{
-			ID:     id,
-			Name:   directoryNodeName(node.Alias, node.Hostname, id),
-			Addr:   strings.TrimSpace(node.Addr),
-			Port:   node.Port,
+			ID:         id,
+			Name:       directoryNodeName(node.Alias, node.Hostname, id),
+			Addr:       strings.TrimSpace(node.Addr),
+			Port:       node.Port,
 			Domain:     strings.ToLower(strings.TrimSpace(node.Domain)),
 			UUID:       strings.TrimSpace(node.UUID),
 			Encryption: strings.TrimSpace(node.Encryption),

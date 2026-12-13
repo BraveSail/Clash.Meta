@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
-	"strings"
 
 	"github.com/metacubex/mihomo/component/icmptunnel"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -92,21 +92,5 @@ func familyName(ipv6 bool) string {
 // which is what left a ping at a mapped name unreachable while a connection to
 // the same name worked, since a dial asks by the name and never consults this.
 func (t *TailnetPeer) destinationIsThePeer(metadata *C.Metadata) bool {
-	host := strings.ToLower(strings.TrimSuffix(metadata.Host, "."))
-	if host == "" {
-		return false
-	}
-	if _, ok := t.option.Domains[host]; ok {
-		return true
-	}
-	for _, name := range []string{t.option.Peer, t.directoryNameKey()} {
-		if name == "" {
-			continue
-		}
-		name = strings.ToLower(name)
-		if host == name || strings.HasPrefix(host, name+".") {
-			return true
-		}
-	}
-	return false
+	return t.view != nil && t.view.Names[meshclaims.Name(metadata.Host)] != ""
 }

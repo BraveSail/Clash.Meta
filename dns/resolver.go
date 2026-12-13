@@ -9,6 +9,7 @@ import (
 	"github.com/metacubex/mihomo/common/arc"
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/singleflight"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -150,6 +151,12 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error) 
 
 // ExchangeContext a batch of dns request with context.Context, and it use cache
 func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	for _, q := range m.Question {
+		if meshclaims.Owns(q.Name) {
+			return nil, meshclaims.ErrRecursive
+		}
+	}
+
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
@@ -185,6 +192,12 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	for _, q := range m.Question {
+		if meshclaims.Owns(q.Name) {
+			return nil, meshclaims.ErrRecursive
+		}
+	}
+
 	q := m.Question[0]
 
 	retryNum := 0

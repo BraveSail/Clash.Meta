@@ -65,6 +65,11 @@ func (d *PeerDirectory) startUnderlayWatch() {
 // whether it learned anything. A network change the host observed calls it with
 // its own reason, so the answer is current before the next report goes out.
 func (d *PeerDirectory) refreshUnderlayInterface(why string) bool {
+	d.probeMu.Lock()
+	defer d.probeMu.Unlock()
+	if d.ctx.Err() != nil {
+		return false
+	}
 	addr, name := d.probeUnderlayInterface()
 	if name == "" {
 		return false
@@ -85,7 +90,7 @@ func (d *PeerDirectory) probeUnderlayInterface() (netip.Addr, string) {
 	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
 	defer cancel()
 	for _, target := range peerDirectoryProbeTargets {
-		conn, err := dialer.DialContext(ctx, target.network, target.addr)
+		conn, err := dialer.ControlDial(ctx, target.network, target.addr)
 		if err != nil {
 			log.Debugln("[PeerDirectory](%s) underlay probe: protected %s dial %s failed: %v",
 				d.Name(), target.network, target.addr, err)

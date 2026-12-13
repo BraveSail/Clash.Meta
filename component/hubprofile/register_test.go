@@ -23,14 +23,14 @@ func TestManagedProfileNeverWritesTheHubResponse(t *testing.T) {
 			return nil
 		},
 	}
-	if err := client.applyYAML([]byte(body)); err != nil || received != body {
+	if err := client.install([]byte(body), "a", 1, true); err != nil || received != body {
 		t.Fatalf("in-memory apply failed: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("raw profile written in managed mode: %v", err)
 	}
 	client.config.MemoryOnly = false
-	if err := client.applyYAML([]byte(body)); err != nil {
+	if err := client.install([]byte(body), "a", 1, true); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != body {

@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/metacubex/mihomo/component/mesh"
-	"github.com/metacubex/mihomo/component/profile/cachefile"
-	C "github.com/metacubex/mihomo/constant"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/mesh"
+	"github.com/metacubex/mihomo/component/profile/cachefile"
+	C "github.com/metacubex/mihomo/constant"
 )
 
 func TestDirectoryActivationIdentityCacheAndNetworkChange(t *testing.T) {
@@ -85,5 +86,44 @@ func TestDirectoryActivationIdentityCacheAndNetworkChange(t *testing.T) {
 	}
 	if _, err := d2.ResolveEndpoint(context.Background(), "a", "a-old"); err == nil {
 		t.Fatal("mismatched identity accepted")
+	}
+}
+
+func TestLateIPv6LookupCannotReplaceNewLink(t *testing.T) {
+	started, allow := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/lookup" {
+			close(started)
+			<-allow
+			fmt.Fprint(w, `{"nodes":{"a":{"id":"a","addr":"2001:db8::1","port":23454,"uuid":"old","encryption":"old"}}}`)
+		}
+	}))
+	defer server.Close()
+	d, err := PreparePeerDirectory(PeerDirectoryOption{URL: server.URL, Token: "fixture", ID: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	done := make(chan error, 1)
+	go func() { _, e := d.Endpoint(context.Background(), "a"); done <- e }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		close(allow)
+		t.Fatal("no lookup")
+	}
+	d.mu.Lock()
+	d.lastInject = time.Now()
+	d.mu.Unlock()
+	d.InjectNetworkChange()
+	d.InjectNetworkChange()
+	close(allow)
+	if <-done == nil {
+		t.Fatal("late IPv6 answer committed")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.peers) != 0 || d.trailing == nil {
+		t.Fatal("lost final network transition")
 	}
 }

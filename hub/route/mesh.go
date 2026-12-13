@@ -3,10 +3,11 @@ package route
 import (
 	"time"
 
-	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/mesh"
+	"github.com/metacubex/mihomo/component/meshclaims"
 
 	"github.com/metacubex/chi/render"
+	"github.com/metacubex/http"
 )
 
 // meshStatus answers what this node's mesh is doing right now, in one read.
@@ -28,7 +29,12 @@ func meshStatus(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	render.JSON(w, r, meshStatusBody(registry.Status()))
+	body := meshStatusBody(registry.Status())
+	if view := meshclaims.Current(); view != nil && view.Self != "" {
+		body["authorization"] = view.Authorization()
+		body["authorizationUntil"] = stamp(view.Until)
+	}
+	render.JSON(w, r, body)
 }
 
 // meshStatusBody is the wire shape, kept beside the handler so the two cannot

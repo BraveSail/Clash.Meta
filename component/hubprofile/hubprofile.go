@@ -27,21 +27,21 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
-
 	"github.com/metacubex/mihomo/common/yaml"
 	"github.com/metacubex/mihomo/component/dialer"
 	meshident "github.com/metacubex/mihomo/component/mesh"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 )
 
 const (
@@ -182,9 +182,23 @@ func (c *Config) pollInterval() time.Duration {
 // caller so this package does not have to know how the core reloads.
 type ApplyFunc func(yaml []byte) error
 
+type StagedApply func(yaml []byte, persist func() error) error
+
+func NewStaged(config Config, apply StagedApply) (*Client, error) {
+	c, err := New(config, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.staged = apply
+	return c, nil
+}
+
 // Client keeps one device's configuration in step with its hub.
 type Client struct {
+	staged   StagedApply
 	commitMu sync.Mutex
+	lifetime context.Context
+	epoch    uint64
 	digest   [sha256.Size]byte
 	revision int64
 	applied  bool
@@ -224,9 +238,16 @@ func New(config Config, apply ApplyFunc) (*Client, error) {
 		return nil, err
 	}
 
+	u, err := url.Parse(config.URL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+		return nil, errors.New("profile: invalid control origin")
+	}
+	if err = meshclaims.CheckControl(u.Hostname()); err != nil {
+		return nil, err
+	}
 	client := &Client{config: config, apply: apply}
 	client.dialDirect = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return dialer.DialContext(ctx, network, address)
+		return dialer.ControlDial(ctx, network, address)
 	}
 	client.direct = &http.Client{
 		Timeout:       fetchTimeout,
@@ -278,29 +299,29 @@ type way struct {
 // Start runs the channel until ctx is done: a pull first, then the socket with
 // the poll beside it so a socket that cannot be held still converges.
 func (c *Client) Start(ctx context.Context) {
-	// The device has to be running something before it can be kept up to
-	// date, and pulling first is also what puts the local file in place for a
-	// caller that reads it.
-	if err := c.Pull(ctx); err != nil {
-		log.Warnln("[Profile] the first pull failed: %s", err.Error())
-		var answered wayAnswered
-		if !c.config.MemoryOnly && !errors.As(err, &answered) && ctx.Err() == nil && c.apply != nil {
-			if b, readErr := os.ReadFile(c.config.filePath()); readErr == nil && len(b) > 0 && len(b) <= maxProfileLen {
-				if e := c.apply(b); e != nil {
-					log.Warnln("[Profile] saved profile rejected: %v", e)
-				} else if r := meshident.Running(); r != nil {
-					r.NoteChannelRoute("disk")
-					r.NoteApply("last-good")
-				}
-			}
+	c.commitMu.Lock()
+	c.lifetime = ctx
+	if !c.config.MemoryOnly && ctx.Err() == nil {
+		if err := c.restore(); err != nil {
+			log.Warnln("[Profile] restore: %v", err)
 		}
 	}
-	go c.pollLoop(ctx)
+	c.commitMu.Unlock()
+	context.AfterFunc(ctx, func() {
+		c.direct.CloseIdleConnections()
+		if c.through != nil {
+			c.through.CloseIdleConnections()
+		}
+	})
+	go func() {
+		if err := c.Pull(ctx); err != nil {
+			log.Warnln("[Profile] first pull: %v", err)
+		}
+		c.pollLoop(ctx)
+	}()
 	go c.watchLoop(ctx)
 }
 
-// pollLoop re-reads the profile on an interval. Every read sends the ETag it
-// holds, so an unchanged profile costs a 304 and no body.
 func (c *Client) pollLoop(ctx context.Context) {
 	ticker := time.NewTicker(c.config.pollInterval())
 	defer ticker.Stop()
@@ -515,8 +536,14 @@ func (c *Client) Pull(ctx context.Context) error {
 
 // pullVia is one attempt over one route.
 func (c *Client) pullVia(ctx context.Context, attempt way, target string) error {
+	c.commitMu.Lock()
+	epoch := c.epoch
+	c.commitMu.Unlock()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
+		return err
+	}
+	if err = meshclaims.CheckControl(request.URL.Hostname()); err != nil {
 		return err
 	}
 	if c.config.Token != "" {
@@ -550,6 +577,21 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 		}
 		return nil
 	case http.StatusUnauthorized, http.StatusForbidden:
+		c.commitMu.Lock()
+		if epoch == c.epoch && ctx.Err() == nil {
+			if v := meshclaims.Current(); v != nil && v.Self == c.config.ID {
+				meshclaims.Withdraw(v)
+			}
+			c.applied = false
+			c.epoch++
+			c.mu.Lock()
+			c.etag = ""
+			c.mu.Unlock()
+			if !c.config.MemoryOnly {
+				_ = atomicSave(c.config.filePath()+".revoked", []byte("revoked"))
+			}
+		}
+		c.commitMu.Unlock()
 		if c.config.Token == "" && len(c.config.SigningSeed) > 0 {
 			if err := c.registerVia(ctx, attempt); err != nil {
 				return wayAnswered{err: err}
@@ -579,7 +621,7 @@ func (c *Client) pullVia(ctx context.Context, attempt way, target string) error 
 	}
 	responseEtag := strings.TrimSpace(response.Header.Get("ETag"))
 	rev, _ := strconv.ParseInt(response.Header.Get("X-Mesh-Revision"), 10, 64)
-	if err := c.commitProfile(body, responseEtag, rev, attempt.name); err != nil {
+	if err := c.commitAt(body, responseEtag, rev, attempt.name, &epoch); err != nil {
 		return wayAnswered{err: err}
 	}
 	return nil
@@ -672,24 +714,40 @@ func (c *Client) rememberWay(index int) {
 }
 
 func (c *Client) commitProfile(body []byte, etag string, rev int64, route string) error {
+	return c.commitAt(body, etag, rev, route, nil)
+}
+func (c *Client) commitAt(body []byte, etag string, rev int64, route string, started *uint64) error {
 	c.commitMu.Lock()
 	defer c.commitMu.Unlock()
 	if len(body) == 0 || len(body) > maxProfileLen {
 		return errors.New("profile: invalid size")
 	}
-	if c.revision > 0 && rev <= c.revision {
+	if c.lifetime != nil && c.lifetime.Err() != nil {
+		return c.lifetime.Err()
+	}
+	if started != nil && *started != c.epoch && rev == 0 {
+		return nil
+	}
+	if c.revision > 0 && rev < c.revision {
 		return nil
 	}
 	digest := sha256.Sum256(body)
+	if c.revision > 0 && rev == c.revision && c.applied {
+		if digest != c.digest || etag != c.etag {
+			return errors.New("profile: conflicting revision")
+		}
+		return nil
+	}
 	changed := !c.applied || digest != c.digest
-	if changed {
-		if err := c.applyYAML(body); err != nil {
+	if changed || rev != c.revision || etag != c.etag {
+		if err := c.install(body, etag, rev, changed); err != nil {
 			if r := meshident.Running(); r != nil {
 				r.NoteChannelError(err)
 			}
 			return err
 		}
 		c.digest, c.applied = digest, true
+		c.epoch++
 	}
 	c.mu.Lock()
 	c.etag = etag
@@ -708,46 +766,6 @@ func (c *Client) commitProfile(body []byte, etag string, rev int64, route string
 	return nil
 }
 
-func (c *Client) applyYAML(body []byte) error {
-	merged := c.merge(body)
-	var staged string
-	if !c.config.MemoryOnly {
-		dir := filepath.Dir(c.config.filePath())
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
-		f, err := os.CreateTemp(dir, ".profile-*")
-		if err != nil {
-			return err
-		}
-		staged = f.Name()
-		defer os.Remove(staged)
-		_, err = f.Write(merged)
-		if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
-			return err
-		}
-	}
-	if c.apply != nil {
-		if err := c.apply(merged); err != nil {
-			return err
-		}
-	}
-	if staged != "" {
-		return os.Rename(staged, c.config.filePath())
-	}
-	return nil
-}
-
-// merge puts the device's own identity back over the pulled YAML.
-//
-// The hub stores one profile and every device pulls it, so the fields that say
-// which device this is cannot live there: they are merged after, and the
-// device's own values win. A key may name a nested field with dots, so one
-// field can be pinned without replacing the block around it.
-//
-// A pull that cannot be read as a mapping is returned as it came: the core
-// then reports the problem where a bad profile should surface, instead of this
-// layer inventing an error of its own.
 func (c *Client) merge(body []byte) []byte {
 	if len(c.config.Keep) == 0 {
 		return body
@@ -848,7 +866,7 @@ func (c *Client) watchURL() (string, error) {
 func transportFor(dial func(ctx context.Context, network, address string) (net.Conn, error)) *http.Transport {
 	if dial == nil {
 		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
+			return dialer.ControlDial(ctx, network, address)
 		}
 	}
 	return &http.Transport{

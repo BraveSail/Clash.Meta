@@ -5,11 +5,11 @@ import (
 	"os"
 
 	"github.com/metacubex/mihomo/common/yaml"
-
 	"github.com/metacubex/mihomo/component/hubprofile"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
+	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -30,20 +30,45 @@ func startHubProfile() func() {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	client, err := hubprofile.New(*block, func(pulled []byte) error {
-		// ParseWithMeshDiscovery, not hub.Parse: the pulled YAML is a whole
-		// configuration, and hub.Parse would read it from the file this one is
-		// being written beside. It reads the peer directory first, before the
-		// parse: the parse runs on the apply path, and a request made there
-		// holds the switch to the new configuration up - and every connection
-		// the old one held with it - for as long as the directory takes to
-		// answer. A profile the hub stores carries no resolved device list, so
-		// this is the only place that request can be made from.
-		parsed, err := config.ParseWithMeshDiscovery(ctx, pulled)
+	var last [32]byte
+	client, err := hubprofile.NewStaged(*block, func(pulled []byte, persist func() error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		digest, err := config.ProfileWithoutMesh(pulled)
 		if err != nil {
 			return err
 		}
-		hub.ApplyConfig(parsed)
+		raw, err := config.UnmarshalRawConfig(pulled)
+		if err != nil {
+			return err
+		}
+		if raw.Mesh != nil && raw.Mesh.DirectoryID == "" {
+			raw.Mesh.DirectoryID = block.ID
+		}
+		if last == digest {
+			candidate, e := config.PrepareMesh(raw.Mesh, config.MeshBlocked(raw))
+			if e != nil {
+				return e
+			}
+			if ctx.Err() != nil {
+				candidate.Close()
+				return ctx.Err()
+			}
+			return executor.ApplyMesh(candidate, persist)
+		}
+		parsed, err := config.ParseRawConfig(raw)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			parsed.MeshSession.Close()
+			return ctx.Err()
+		}
+		if err = hub.ApplyStaged(parsed, persist); err != nil {
+			return err
+		}
+		last = digest
 		return nil
 	})
 	if err != nil {

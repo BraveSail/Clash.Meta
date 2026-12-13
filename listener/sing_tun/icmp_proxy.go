@@ -8,15 +8,18 @@ import (
 	"sync"
 	"time"
 
-	tun "github.com/metacubex/sing-tun"
-	"github.com/metacubex/sing/common/buf"
-	M "github.com/metacubex/sing/common/metadata"
-
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/icmptunnel"
+	"github.com/metacubex/mihomo/component/meshclaims"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
+
+	tun "github.com/metacubex/sing-tun"
+	"github.com/metacubex/sing-tun/ping"
+	"github.com/metacubex/sing/common/buf"
+	M "github.com/metacubex/sing/common/metadata"
 )
 
 // icmpProxyDestination carries an echo through the outbound the rules selected.
@@ -88,6 +91,9 @@ func (h *ListenerHandler) prepareICMPProxy(
 	proxy, err := tunnel.MatchProxy(metadata)
 	if err != nil {
 		log.Debugln("[ICMP] %s: %s", destination.Addr, err)
+		if meshclaims.Owns(metadata.Host) {
+			return newICMPProxyDestination(parent, routeContext, unreachableCarrier{}, metadata, timeout)
+		}
 		return nil
 	}
 	if proxy == nil {
@@ -324,6 +330,7 @@ func resolveForEcho(ctx context.Context, host string, ipv6 bool) (netip.Addr, er
 // the answer is readdressed to the placeholder before it is written into the
 // tunnel, because a tool drops an answer from an address it did not ping.
 type icmpDirectDestination struct {
+	meshView *meshclaims.View
 	ctx      context.Context
 	cancel   context.CancelFunc
 	back     tun.DirectRouteContext
@@ -349,7 +356,13 @@ func newICMPDirectDestination(
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &icmpDirectDestination{
+	var view *meshclaims.View
+	if cur := meshclaims.Current(); cur != nil {
+		if st, _, _ := cur.Lookup(metadata.Host); st != meshclaims.NotMine {
+			view = cur
+		}
+	}
+	return &icmpDirectDestination{meshView: view,
 		ctx:      ctx,
 		cancel:   cancel,
 		back:     back,
@@ -386,14 +399,28 @@ func (d *icmpDirectDestination) WritePacket(packet *buf.Buffer) error {
 func (d *icmpDirectDestination) destination() (tun.DirectRouteDestination, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, meshclaims.ErrWithdrawn
+	}
+	if d.meshView != nil {
+		now := meshclaims.Current()
+		state, id, err := now.Lookup(d.metadata.Host)
+		old := d.meshView.Names[meshclaims.Name(d.metadata.Host)]
+		if err != nil || state != meshclaims.Claimed || old != id || d.meshView.Scope != now.Scope || now.Members[id].Encryption != d.meshView.Members[old].Encryption || (now.Members[id].Addr.IsValid() && now.Members[id].Addr != d.real) {
+			return nil, meshclaims.ErrWithdrawn
+		}
+	}
 	if d.direct != nil && !d.direct.IsClosed() {
 		return d.direct, nil
 	}
-	direct, err := directICMPDestination(
-		M.SocksaddrFrom(d.real, 0),
-		readdressedRoute{back: d.back, source: d.pinged},
-		d.timeout,
-	)
+	route := readdressedRoute{back: d.back, source: d.pinged}
+	var direct tun.DirectRouteDestination
+	var err error
+	if d.meshView != nil {
+		direct, err = ping.ConnectDestination(d.ctx, log.SingLogger, dialer.MeshICMPControl(d.real), d.real, route, d.timeout)
+	} else {
+		direct, err = directICMPDestination(M.SocksaddrFrom(d.real, 0), route, d.timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
