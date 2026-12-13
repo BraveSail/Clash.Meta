@@ -49,7 +49,7 @@ func isTunnelInterface(name string) bool {
 	n := strings.ToLower(name)
 	for _, prefix := range []string{"tun", "utun", "tap", "wg", "ppp", "ipsec", "tailscale"} {
 		if strings.HasPrefix(n, prefix) {
-			return true
+			return !dialer.PhysicalPPPoE(name)
 		}
 	}
 	return false

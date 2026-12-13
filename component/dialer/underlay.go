@@ -61,7 +61,7 @@ func physicalInterface(dst netip.Addr, hint string) (string, error) {
 		}
 	}
 	hint = platformRoute(hint)
-	if hint == "" || virtual(hint) {
+	if hint == "" || (virtual(hint) && !PhysicalPPPoE(hint)) {
 		return "", fmt.Errorf("mesh: no physical route via %q", hint)
 	}
 	return hint, nil
